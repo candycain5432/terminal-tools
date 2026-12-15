@@ -1,0 +1,1353 @@
+#!/usr/bin/env python3
+"""
+timelapse-tui: a full-screen terminal app for turning videos into timelapses.
+
+    timelapse-tui               browse from the current folder
+    timelapse-tui ~/Videos      start in a folder
+    timelapse-tui a.mp4 b.mov   start with these videos selected
+
+Keys are shown at the bottom of the screen. Needs ffmpeg + ffprobe.
+Produces the same files as the `timelapse` command.
+"""
+
+import curses
+import json
+import locale
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import textwrap
+import threading
+import time
+import unicodedata
+from collections import deque
+from pathlib import Path
+
+os.environ.setdefault("ESCDELAY", "25")
+locale.setlocale(locale.LC_ALL, "")
+
+VIDEO_EXT = {".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".mts", ".m2ts", ".ts", ".wmv",
+             ".flv", ".3gp", ".mpg", ".mpeg", ".lrv", ".insv", ".mxf", ".ogv", ".dv"}
+OUT_EXT = {".mp4", ".m4v", ".mov", ".mkv"}
+
+SPEEDS = [2, 3, 4, 5, 6, 8, 10, 12, 15, 20, 25, 30, 40, 50, 60, 75, 100, 150, 200, 300, 500, 1000]
+LENGTHS = [5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 300, 600, 900, 1800]
+RESOLUTIONS = [None, 2160, 1440, 1080, 720, 480]
+FPS_CHOICES = [None, 24, 25, 30, 50, 60]
+QUALITIES = ["low", "medium", "high", "max"]
+CRF = {"low": 28, "medium": 23, "high": 18, "max": 14}
+MAX_AUTO_FPS = 60
+SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+HOME = str(Path.home())
+
+
+# ─── text & number formatting ────────────────────────────────────────────────
+
+def num(x, digits=2):
+    s = f"{x:.{digits}f}".rstrip("0").rstrip(".")
+    return s or "0"
+
+
+def fmt_dur(s):
+    if s < 10:
+        return num(s, 1) + "s"
+    s = int(s + 0.5)
+    h, m, x = s // 3600, s % 3600 // 60, s % 60
+    if h:
+        return f"{h}h {m:02d}m {x:02d}s"
+    return f"{m}m {x:02d}s" if m else f"{x}s"
+
+
+def clock(s):
+    s = int(max(0, s))
+    h, m, x = s // 3600, s % 3600 // 60, s % 60
+    return f"{h}:{m:02d}:{x:02d}" if h else f"{m}:{x:02d}"
+
+
+def fmt_size(n, short=False):
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            if short:
+                u = unit[0]
+                return f"{n:.0f}{u}" if n >= 100 or unit == "B" else f"{n:.1f}{u}"
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def res_label(w, h):
+    short = min(w, h)
+    if short >= 4320:
+        return "8K"
+    if short >= 2160:
+        return "4K"
+    return f"{short}p"
+
+
+def tilde(p):
+    s = str(p)
+    return "~" + s[len(HOME):] if s == HOME or s.startswith(HOME + "/") else s
+
+
+def clean(s):
+    return "".join(c if c.isprintable() else "?" for c in s)
+
+
+def parse_speed(t):
+    t = t.strip().lower().rstrip("x×").strip()
+    try:
+        v = float(t)
+    except ValueError:
+        return None
+    return v if 1 < v <= 100000 else None
+
+
+def parse_time(t):
+    t = t.strip().lower().replace(" ", "")
+    n = r"(\d+(?:\.\d+)?)"
+    if m := re.fullmatch(r"(\d+):" + n, t):
+        v = int(m[1]) * 60 + float(m[2])
+    elif m := re.fullmatch(r"(\d+):(\d+):" + n, t):
+        v = int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3])
+    elif t and (m := re.fullmatch(rf"(?:{n}h)?(?:{n}m(?:in)?)?(?:{n}s?)?", t)):
+        v = float(m[1] or 0) * 3600 + float(m[2] or 0) * 60 + float(m[3] or 0)
+    else:
+        return None
+    return v if v > 0 else None
+
+
+def length_str(s):
+    return clock(s) if s >= 60 and s == int(s) else num(s, 1) + "s"
+
+
+# display width (wide CJK / emoji take two cells)
+def cw(c):
+    if unicodedata.combining(c) or c in "​‍️":
+        return 0
+    return 2 if unicodedata.east_asian_width(c) in "WF" else 1
+
+
+def swidth(s):
+    return sum(cw(c) for c in s)
+
+
+def clip(s, w):
+    if w <= 0:
+        return ""
+    if swidth(s) <= w:
+        return s
+    out, used = [], 0
+    for c in s:
+        if used + cw(c) > w - 1:
+            break
+        out.append(c)
+        used += cw(c)
+    return "".join(out) + "…"
+
+
+def clip_left(s, w):
+    if swidth(s) <= w:
+        return s
+    out, used = [], 0
+    for c in reversed(s):
+        if used + cw(c) > w - 1:
+            break
+        out.append(c)
+        used += cw(c)
+    return "…" + "".join(reversed(out))
+
+
+# ─── video probing ───────────────────────────────────────────────────────────
+
+class Info:
+    def __init__(self, ok=True, w=0, h=0, fps=0.0, fps_frac="0/0", dur=0.0, err=""):
+        self.ok, self.w, self.h, self.fps, self.fps_frac, self.dur, self.err = ok, w, h, fps, fps_frac, dur, err
+
+
+def frac(f):
+    try:
+        if "/" in f:
+            a, b = f.split("/", 1)
+            return float(a) / float(b) if float(b) else 0.0
+        return float(f)
+    except (ValueError, TypeError):
+        return 0.0
+
+
+def probe(path):
+    try:
+        r = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+             "stream=width,height,avg_frame_rate,r_frame_rate:stream_side_data=rotation:format=duration",
+             "-of", "json", "-i", f"file:{path}"],
+            capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+        d = json.loads(r.stdout or "{}")
+    except (subprocess.TimeoutExpired, json.JSONDecodeError, OSError):
+        return Info(ok=False, err="couldn't read this file")
+    streams = d.get("streams") or []
+    if not streams or not streams[0].get("width"):
+        return Info(ok=False, err="no video in this file")
+    st = streams[0]
+    w, h = int(st["width"]), int(st["height"])
+    rot = 0
+    for sd in st.get("side_data_list") or []:
+        if "rotation" in sd:
+            rot = int(float(sd["rotation"]))
+    if abs(rot) % 180 == 90:
+        w, h = h, w
+    ff = st.get("avg_frame_rate") or "0/0"
+    if ff == "0/0":
+        ff = st.get("r_frame_rate") or "0/0"
+    try:
+        dur = float((d.get("format") or {}).get("duration") or 0)
+    except ValueError:
+        dur = 0.0
+    return Info(True, w, h, frac(ff), ff, dur)
+
+
+class Prober:
+    """Probes videos in a background thread so the UI never freezes."""
+
+    def __init__(self):
+        self.cache = {}
+        self.q = deque()
+        self.cv = threading.Condition()
+        threading.Thread(target=self._run, daemon=True).start()
+
+    @staticmethod
+    def key(path):
+        try:
+            st = os.stat(path)
+            return (str(path), st.st_mtime_ns, st.st_size)
+        except OSError:
+            return (str(path), 0, 0)
+
+    def get(self, path, urgent=False):
+        k = self.key(path)
+        if k in self.cache:
+            return self.cache[k]
+        with self.cv:
+            (self.q.appendleft if urgent else self.q.append)(k)
+            self.cv.notify()
+        return None
+
+    def now(self, path):
+        k = self.key(path)
+        if k not in self.cache:
+            self.cache[k] = probe(path)
+        return self.cache[k]
+
+    def _run(self):
+        while True:
+            with self.cv:
+                while not self.q:
+                    self.cv.wait()
+                k = self.q.popleft()
+            if k not in self.cache:
+                self.cache[k] = probe(k[0])
+
+
+# ─── settings → ffmpeg plan ──────────────────────────────────────────────────
+
+class Settings:
+    def __init__(self):
+        self.mode = "speed"      # "speed" or "length"
+        self.speed = 10.0
+        self.length = 30.0
+        self.res = None
+        self.fps = None
+        self.quality = "high"
+        self.smooth = False
+        self.names = {}          # input path → custom output Path
+
+
+class Plan:
+    def __init__(self, src, info):
+        self.src, self.info = Path(src), info
+        self.err = None
+        self.speed = 0.0
+        self.ofps, self.ofps_n, self.odur = "30", 30.0, 0.0
+        self.ow = self.oh = 0
+        self.vf = ""
+        self.out = None
+        # filled in while rendering
+        self.status = "waiting"
+        self.p = 0.0
+        self.t0 = 0.0
+        self.took = 0.0
+        self.size = 0
+        self.msg = ""
+
+
+def make_plan(src, info, s):
+    p = Plan(src, info)
+    if not info.ok:
+        p.err = info.err
+        return p
+    if s.mode == "length":
+        if info.dur <= 0:
+            p.err = "can't read its length, use Speed mode"
+            return p
+        if info.dur <= s.length:
+            p.err = f"only {fmt_dur(info.dur)} long, pick a shorter length"
+            return p
+        speed = info.dur / s.length
+    else:
+        speed = s.speed
+    p.speed = speed
+
+    if s.fps:
+        p.ofps = str(s.fps)
+    elif info.fps > MAX_AUTO_FPS:
+        p.ofps = str(MAX_AUTO_FPS)
+    elif info.fps > 0:
+        p.ofps = info.fps_frac
+    p.ofps_n = frac(p.ofps)
+    p.odur = info.dur / speed
+    if info.dur > 0 and p.odur * p.ofps_n < 1:
+        p.err = f"at {num(speed, 1)}× it'd be under one frame, go slower"
+        return p
+
+    vf = []
+    if s.smooth:   # average 2^k frames with a cheap halving cascade, then drop frames
+        n = speed * info.fps / p.ofps_n if info.fps > 0 else speed
+        k = 0
+        while 2 ** (k + 1) <= n and k < 8:
+            k += 1
+        vf += ["tblend=all_mode=average", "framestep=2"] * k
+    vf += [f"setpts=(PTS-STARTPTS)/{speed:.6f}", f"fps={p.ofps}"]
+    w, h = info.w, info.h
+    ow, oh, short = w, h, min(w, h)
+    if s.res and s.res < short:    # "1080p" means the short side, so portrait clips work too
+        if w >= h:
+            oh, ow = s.res, (w * s.res // h + 1) // 2 * 2
+            vf.append(f"scale=-2:{s.res}:flags=lanczos")
+        else:
+            ow, oh = s.res, (h * s.res // w + 1) // 2 * 2
+            vf.append(f"scale={s.res}:-2:flags=lanczos")
+    if ow % 2 or oh % 2:
+        vf.append("scale=trunc(iw/2)*2:trunc(ih/2)*2")
+        ow, oh = ow // 2 * 2, oh // 2 * 2
+    vf.append("format=yuv420p")
+    p.vf, p.ow, p.oh = ",".join(vf), ow, oh
+
+    custom = s.names.get(str(p.src))
+    p.out = custom or p.src.with_name(f"{p.src.stem}_timelapse_{num(round(speed, 1), 1)}x.mp4")
+    try:
+        if p.out.exists() and p.out.resolve() == p.src.resolve():
+            p.err = "the output would overwrite the original"
+    except OSError:
+        pass
+    return p
+
+
+def in_meta(i):
+    parts = [f"{i.w}×{i.h}"]
+    if i.fps > 0:
+        parts.append(f"{num(i.fps)} fps")
+    if i.dur > 0:
+        parts.append(fmt_dur(i.dur))
+    return " · ".join(parts)
+
+
+# ─── encoder ─────────────────────────────────────────────────────────────────
+
+class Encoder(threading.Thread):
+    def __init__(self, plans, quality):
+        super().__init__(daemon=True)
+        self.plans, self.crf = plans, CRF[quality]
+        self.cur = 0
+        self.cancelled = False
+        self.finished = False
+        self.proc = None
+        self.t0 = time.time()
+        self.took = 0.0
+
+    def run(self):
+        for i, p in enumerate(self.plans):
+            if self.cancelled:
+                p.status = "cancelled"
+                continue
+            self.cur = i
+            try:
+                self._one(p)
+            except Exception as e:   # never leave the UI hanging
+                p.status, p.msg = "failed", str(e)
+        self.took = time.time() - self.t0
+        self.finished = True
+
+    def _one(self, p):
+        p.status, p.t0 = "running", time.time()
+        out = p.out
+        tmp = out.with_name(f".{out.stem}.partial{out.suffix}")
+        try:
+            out.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            p.status, p.msg = "failed", f"can't create folder: {e.strerror}"
+            return
+        mux = ["-movflags", "+faststart"] if out.suffix.lower() in (".mp4", ".m4v", ".mov") else []
+        cmd = ["ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error", "-y",
+               "-i", f"file:{p.src}", "-map", "0:v:0", "-map_chapters", "-1",
+               "-vf", p.vf, "-c:v", "libx264", "-preset", "medium", "-crf", str(self.crf), *mux,
+               "-progress", "pipe:1", "-stats_period", "0.25", f"file:{tmp}"]
+        expected = p.odur * 1e6
+        with tempfile.TemporaryFile(mode="w+") as errf:
+            self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errf, stdin=subprocess.DEVNULL,
+                                         text=True, start_new_session=True)
+            if self.cancelled:
+                self.proc.terminate()
+            for line in self.proc.stdout:
+                k, _, v = line.strip().partition("=")
+                if k == "out_time_us" and v.isdigit() and expected > 0:
+                    p.p = min(int(v) / expected, 0.999)
+            rc = self.proc.wait()
+            self.proc = None
+            p.took = time.time() - p.t0
+            if self.cancelled:
+                tmp.unlink(missing_ok=True)
+                p.status = "cancelled"
+            elif rc == 0 and tmp.exists() and tmp.stat().st_size > 0:
+                os.replace(tmp, out)
+                p.status, p.p, p.size = "done", 1.0, out.stat().st_size
+            else:
+                tmp.unlink(missing_ok=True)
+                errf.seek(0)
+                lines = [ln.strip() for ln in errf.read().splitlines() if ln.strip()]
+                p.status, p.msg = "failed", (lines[-1] if lines else f"ffmpeg stopped (code {rc})")
+
+    def cancel(self):
+        self.cancelled = True
+        pr = self.proc
+        if pr and pr.poll() is None:
+            pr.terminate()
+            t = threading.Timer(4, lambda: pr.poll() is None and pr.kill())
+            t.daemon = True
+            t.start()
+
+
+# ─── the app ─────────────────────────────────────────────────────────────────
+
+class Entry:
+    def __init__(self, name, path, is_dir, size=0, up=False):
+        self.name, self.path, self.is_dir, self.size, self.up = name, path, is_dir, size, up
+
+
+KEYMAP = {
+    curses.KEY_UP: "up", curses.KEY_DOWN: "down", curses.KEY_LEFT: "left", curses.KEY_RIGHT: "right",
+    curses.KEY_ENTER: "enter", curses.KEY_BACKSPACE: "backspace", curses.KEY_DC: "delete",
+    curses.KEY_HOME: "home", curses.KEY_END: "end", curses.KEY_PPAGE: "pgup", curses.KEY_NPAGE: "pgdn",
+    curses.KEY_BTAB: "btab", curses.KEY_RESIZE: "resize",
+}
+
+
+def norm(k):
+    if isinstance(k, int):
+        return KEYMAP.get(k)
+    return {"\n": "enter", "\r": "enter", "\x1b": "esc", "\t": "tab", "\x7f": "backspace", "\b": "backspace",
+            "\x03": "ctrl-c", "\x15": "ctrl-u", " ": "space"}.get(k, k)
+
+
+class App:
+    def __init__(self, scr, start_dir, pre):
+        self.scr = scr
+        self.prober = Prober()
+        self.s = Settings()
+        self.entries, self.cur, self.top = [], 0, 0
+        self.cwd = Path(start_dir)
+        self.marked = []
+        self.focus = "files"
+        self.row = 1
+        self.hidden = False
+        self.flash_msg = None
+        self.modal = None
+        self.edit = None
+        self.cursor_at = None
+        self.screen = "browse"
+        self.enc = None
+        self.notified = False
+        self.made = []
+        self.quit = False
+        self.init_colors()
+        if not self.load_dir(self.cwd):
+            self.load_dir(Path.home())
+        if len(pre) == 1 and any(e.path == pre[0] for e in self.entries):
+            self.cur = next(i for i, e in enumerate(self.entries) if e.path == pre[0])
+            self.focus = "settings"
+        elif pre:
+            self.marked = [str(p) for p in pre]
+
+    # ── setup / helpers ──
+    def init_colors(self):
+        self.c = dict.fromkeys(("accent", "cyan", "green", "yellow", "red", "blue", "grey"), 0)
+        if curses.has_colors():
+            curses.start_color()
+            try:
+                curses.use_default_colors()
+                bg = -1
+            except curses.error:
+                bg = curses.COLOR_BLACK
+            grey = 8 if curses.COLORS >= 16 else curses.COLOR_WHITE
+            cols = {"accent": curses.COLOR_MAGENTA, "cyan": curses.COLOR_CYAN, "green": curses.COLOR_GREEN,
+                    "yellow": curses.COLOR_YELLOW, "red": curses.COLOR_RED, "blue": curses.COLOR_BLUE, "grey": grey}
+            for i, (k, col) in enumerate(cols.items(), 1):
+                curses.init_pair(i, col, bg)
+                self.c[k] = curses.color_pair(i)
+            if curses.COLORS < 16:
+                self.c["grey"] |= curses.A_DIM
+        else:
+            self.c["grey"] = curses.A_DIM
+        self.B = curses.A_BOLD
+
+    def put(self, y, x, text, attr=0, w=None):
+        H, W = self.scr.getmaxyx()
+        if y < 0 or y >= H or x < 0 or x >= W:
+            return x
+        maxw = W - x if w is None else min(w, W - x)
+        text = clip(text, maxw)
+        try:
+            self.scr.addstr(y, x, text, attr)
+        except curses.error:
+            pass
+        return x + swidth(text)
+
+    def flash(self, text, kind="info", secs=4):
+        self.flash_msg = (text, kind, time.time() + secs)
+
+    def ask(self, title, lines, yes, no=None, yes_label="yes", no_label="no"):
+        self.modal = {"title": title, "lines": lines,
+                      "keys": {"y": yes, "n": no, "esc": no, "q": no},
+                      "hints": [("y", yes_label), ("n", no_label)]}
+
+    def bar(self, y, x, w, p, attr):
+        halves = int(max(0.0, min(1.0, p)) * w * 2)
+        full, tip = halves // 2, halves % 2
+        self.put(y, x, "━" * full, attr)
+        if tip:
+            self.put(y, x + full, "╸", attr)
+        self.put(y, x + full + tip, "━" * (w - full - tip), self.c["grey"])
+
+    def open_external(self, path):
+        try:
+            subprocess.Popen(["xdg-open", str(path)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+            self.flash(f"Opening {clean(Path(path).name) or path}…")
+        except OSError:
+            self.flash("Couldn't open it (is xdg-open installed?)", "err")
+
+    # ── files ──
+    def load_dir(self, path, select=None):
+        path = Path(os.path.abspath(path))
+        try:
+            with os.scandir(path) as it:
+                items = list(it)
+        except OSError as e:
+            self.flash(f"Can't open {tilde(path)}: {e.strerror}", "err")
+            return False
+        dirs, vids = [], []
+        for e in items:
+            if not self.hidden and e.name.startswith("."):
+                continue
+            try:
+                if e.is_dir():
+                    dirs.append(Entry(e.name, Path(e.path), True))
+                elif e.is_file() and os.path.splitext(e.name)[1].lower() in VIDEO_EXT:
+                    vids.append(Entry(e.name, Path(e.path), False, e.stat().st_size))
+            except OSError:
+                pass
+        dirs.sort(key=lambda e: e.name.lower())
+        vids.sort(key=lambda e: e.name.lower())
+        up = [Entry("..", path.parent, True, up=True)] if path.parent != path else []
+        self.entries, self.cwd = up + dirs + vids, path
+        for v in vids:
+            self.prober.get(v.path)
+        idx = next((i for i, e in enumerate(self.entries) if select and e.name == select), None)
+        if idx is None:
+            idx = next((i for i, e in enumerate(self.entries) if not e.is_dir), min(len(up), len(self.entries) - 1))
+        self.cur, self.top = max(idx, 0), 0
+        return True
+
+    def entry(self):
+        return self.entries[self.cur] if 0 <= self.cur < len(self.entries) else None
+
+    def targets(self):
+        if self.marked:
+            return [Path(p) for p in self.marked]
+        e = self.entry()
+        return [e.path] if e and not e.is_dir else []
+
+    def plan_for(self, path, blocking=False):
+        info = self.prober.now(path) if blocking else self.prober.get(path, urgent=True)
+        return make_plan(path, info, self.s) if info else None
+
+    # ── settings rows ──
+    def setting_rows(self):
+        s, tg = self.s, self.targets()
+        info = self.prober.get(tg[0], urgent=True) if len(tg) == 1 else None
+        rows = [("mode", "Mode", "Speed" if s.mode == "speed" else "Fit to length", True)]
+        if s.mode == "speed":
+            rows.append(("speed", "Speed", f"{num(s.speed)}×", True))
+        else:
+            rows.append(("length", "Length", fmt_dur(s.length), True))
+        rows.append(("res", "Resolution", "Original" if not s.res else ("4K" if s.res == 2160 else f"{s.res}p"), True))
+        if s.fps:
+            fps = f"{s.fps} fps"
+        else:
+            src = info.fps if info and info.ok and info.fps > 0 else 0
+            fps = "Same as video" + (f" ({num(min(src, MAX_AUTO_FPS))})" if src else "")
+        rows.append(("fps", "Frame rate", fps, True))
+        rows.append(("quality", "Quality", s.quality.capitalize(), True))
+        rows.append(("smooth", "Motion blur", "On" if s.smooth else "Off", True))
+        if len(tg) == 1:
+            plan = self.plan_for(tg[0])
+            if plan and plan.out:
+                name = plan.out.name if plan.out.parent == tg[0].parent else tilde(plan.out)
+                out = name + ("  (custom)" if str(tg[0]) in s.names else "")
+            else:
+                out = "-" if plan else "…"
+        elif tg:
+            out = "next to each video"
+        else:
+            out = "-"
+        rows.append(("out", "Save as", out, False))
+        rows.append(("start", "", "", False))
+        return rows
+
+    def change(self, key, d):
+        s = self.s
+
+        def step(values, cur):
+            if d > 0:
+                nxt = [v for v in values if v > cur + 1e-9]
+                return nxt[0] if nxt else values[-1]
+            prv = [v for v in values if v < cur - 1e-9]
+            return prv[-1] if prv else values[0]
+
+        def cycle(values, cur):
+            return values[(values.index(cur) + d) % len(values)]
+
+        if key == "mode":
+            s.mode = "length" if s.mode == "speed" else "speed"
+        elif key == "speed":
+            s.speed = float(step(SPEEDS, s.speed))
+        elif key == "length":
+            s.length = float(step(LENGTHS, s.length))
+        elif key == "res":
+            s.res = cycle(RESOLUTIONS, s.res)
+        elif key == "fps":
+            s.fps = cycle(FPS_CHOICES, s.fps)
+        elif key == "quality":
+            s.quality = cycle(QUALITIES, s.quality)
+        elif key == "smooth":
+            s.smooth = not s.smooth
+        elif key == "out" and d < 0:
+            tg = self.targets()
+            if len(tg) == 1 and s.names.pop(str(tg[0]), None):
+                self.flash("Back to the automatic name")
+
+    # ── editing a value ──
+    def begin_edit(self, key, initial=None):
+        tg = self.targets()
+        if key == "out":
+            if len(tg) != 1:
+                self.flash("With several videos, each one is saved next to its original", "warn")
+                return
+            plan = self.plan_for(tg[0], blocking=True)
+            if not plan or not plan.out:
+                return
+            cur = plan.out.name if plan.out.parent == tg[0].parent else tilde(plan.out)
+        elif key == "speed":
+            cur = num(self.s.speed)
+        else:
+            cur = length_str(self.s.length)
+        buf = cur if initial is None else initial
+        self.edit = {"key": key, "buf": buf, "pos": len(buf)}
+
+    def commit_edit(self):
+        key, buf = self.edit["key"], self.edit["buf"].strip()
+        if key == "speed":
+            v = parse_speed(buf)
+            if v is None:
+                return self.flash("Speed must be a number above 1, like 12 or 12x", "err")
+            self.s.speed = v
+        elif key == "length":
+            v = parse_time(buf)
+            if v is None:
+                return self.flash("Try a length like 45s, 2m, 1m30s or 1:30", "err")
+            self.s.length = v
+        elif key == "out":
+            src = self.targets()[0]
+            if not buf:
+                self.s.names.pop(str(src), None)
+            else:
+                p = Path(os.path.expanduser(buf))
+                if not p.is_absolute():
+                    p = src.parent / p
+                if p.suffix.lower() not in OUT_EXT:
+                    if p.suffix:
+                        return self.flash("Save as .mp4, .mov or .mkv", "err")
+                    p = p.with_name(p.name + ".mp4")
+                self.s.names[str(src)] = p
+        self.edit = None
+
+    # ── starting a render ──
+    def start(self):
+        tg = self.targets()
+        if not tg:
+            return self.flash("Pick a video first: enter on a file, or space to select several", "warn")
+        plans = [self.plan_for(p, blocking=True) for p in tg]
+        ok = [p for p in plans if not p.err]
+        bad = [p for p in plans if p.err]
+        if not ok:
+            p = bad[0]
+            return self.flash(f"{clean(p.src.name)}: {p.err}" if len(bad) == 1
+                              else f"None of these {len(bad)} videos can be made ({p.err})", "err")
+        seen = set()
+        for p in ok:   # two inputs with the same name → don't overwrite each other
+            o, n = p.out, 2
+            while str(o) in seen:
+                o = p.out.with_name(f"{p.out.stem}_{n}{p.out.suffix}")
+                n += 1
+            p.out = o
+            seen.add(str(o))
+
+        def conflicts():
+            ex = [p for p in ok if p.out.exists()]
+            if not ex:
+                return self.launch(ok)
+            lines = [("This file already exists:" if len(ex) == 1 else f"{len(ex)} files already exist:")]
+            lines += ["  " + clean(p.out.name) for p in ex[:5]]
+            if len(ex) > 5:
+                lines.append(f"  …and {len(ex) - 5} more")
+            self.ask("Overwrite?", lines, yes=lambda: self.launch(ok), yes_label="overwrite", no_label="cancel")
+
+        if bad:
+            lines = [f"{len(bad)} of {len(plans)} can't be made:"]
+            lines += [f"  {clean(p.src.name)}: {p.err}" for p in bad[:5]]
+            lines += ["", f"Render the other {len(ok)}?"]
+            self.ask("Skip some videos?", lines, yes=conflicts)
+        else:
+            conflicts()
+
+    def launch(self, plans):
+        self.enc = Encoder(plans, self.s.quality)
+        self.enc.start()
+        self.screen, self.notified, self.flash_msg = "render", False, None
+
+    def back_to_browse(self):
+        done = [p for p in self.enc.plans if p.status == "done"]
+        sel = done[-1].out.name if done and done[-1].out.parent == self.cwd else (self.entry().name if self.entry() else None)
+        self.screen, self.enc = "browse", None
+        if done:
+            self.marked = []
+        self.load_dir(self.cwd, select=sel)
+        self.focus = "files"
+
+    # ── main loop ──
+    def loop(self):
+        curses.raw()
+        self.scr.keypad(True)
+        self.scr.timeout(100)
+        while not self.quit:
+            self.tick()
+            self.draw()
+            try:
+                k = self.scr.get_wch()
+            except curses.error:
+                continue
+            except KeyboardInterrupt:
+                k = "\x03"
+            self.on_key(norm(k))
+
+    def tick(self):
+        if self.flash_msg and time.time() > self.flash_msg[2]:
+            self.flash_msg = None
+        enc = self.enc
+        if enc and enc.finished and not self.notified:
+            self.notified = True
+            done = [p for p in enc.plans if p.status == "done"]
+            self.made += [(p.out, p.size) for p in done]
+            if enc.took > 15 and done and shutil.which("notify-send"):
+                body = done[0].out.name if len(done) == 1 else f"{len(done)} videos ready"
+                try:
+                    subprocess.Popen(["notify-send", "-a", "timelapse", "Timelapse finished", body],
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL, start_new_session=True)
+                except OSError:
+                    pass
+
+    # ── keys ──
+    def on_key(self, k):
+        if k is None or k == "resize":
+            return
+        if self.modal:
+            fn = self.modal["keys"].get(k, False)
+            if fn is not False:
+                self.modal = None
+                if fn:
+                    fn()
+            return
+        if self.edit:
+            return self.key_edit(k)
+        if self.screen == "browse":
+            return self.key_browse(k)
+        return self.key_render(k)
+
+    def key_edit(self, k):
+        e = self.edit
+        buf, pos = e["buf"], e["pos"]
+        if k == "enter":
+            self.commit_edit()
+        elif k in ("esc", "ctrl-c"):
+            self.edit = None
+        elif k == "backspace" and pos > 0:
+            e["buf"], e["pos"] = buf[:pos - 1] + buf[pos:], pos - 1
+        elif k == "delete":
+            e["buf"] = buf[:pos] + buf[pos + 1:]
+        elif k == "left":
+            e["pos"] = max(0, pos - 1)
+        elif k == "right":
+            e["pos"] = min(len(buf), pos + 1)
+        elif k == "home":
+            e["pos"] = 0
+        elif k == "end":
+            e["pos"] = len(buf)
+        elif k == "ctrl-u":
+            e["buf"], e["pos"] = "", 0
+        else:
+            ch = " " if k == "space" else k
+            if len(ch) == 1 and ch.isprintable():
+                e["buf"], e["pos"] = buf[:pos] + ch + buf[pos:], pos + 1
+
+    def key_browse(self, k):
+        if k in ("q", "ctrl-c"):
+            self.quit = True
+        elif k in ("tab", "btab"):
+            self.focus = "settings" if self.focus == "files" else "files"
+        elif k == "r":
+            self.start()
+        elif k == ".":
+            self.hidden = not self.hidden
+            e = self.entry()
+            self.load_dir(self.cwd, select=e.name if e else None)
+            self.flash("Showing hidden files" if self.hidden else "Hiding hidden files")
+        elif k == "~":
+            self.load_dir(Path.home())
+            self.focus = "files"
+        elif self.focus == "files":
+            self.key_files(k)
+        else:
+            self.key_settings(k)
+
+    def key_files(self, k):
+        n = len(self.entries)
+        H, _ = self.scr.getmaxyx()
+        page = max(1, H - 7)
+        e = self.entry()
+        if k in ("up", "k"):
+            self.cur = max(0, self.cur - 1)
+        elif k in ("down", "j"):
+            self.cur = min(n - 1, self.cur + 1)
+        elif k == "pgup":
+            self.cur = max(0, self.cur - page)
+        elif k == "pgdn":
+            self.cur = min(n - 1, self.cur + page)
+        elif k in ("home", "g"):
+            self.cur = 0
+        elif k in ("end", "G"):
+            self.cur = n - 1
+        elif k in ("enter", "right", "l") and e:
+            if e.is_dir:
+                self.load_dir(e.path, select=self.cwd.name if e.up else None)
+            elif k == "enter" or not self.marked:
+                self.focus, self.row = "settings", 1
+        elif k in ("left", "h", "backspace"):
+            if self.cwd.parent != self.cwd:
+                self.load_dir(self.cwd.parent, select=self.cwd.name)
+        elif k == "space" and e:
+            if not e.is_dir:
+                p = str(e.path)
+                self.marked.remove(p) if p in self.marked else self.marked.append(p)
+            self.cur = min(n - 1, self.cur + 1)
+        elif k == "a":
+            vids = [str(x.path) for x in self.entries if not x.is_dir]
+            if vids and all(v in self.marked for v in vids):
+                self.marked = [m for m in self.marked if m not in vids]
+            else:
+                self.marked += [v for v in vids if v not in self.marked]
+        elif k == "esc" and self.marked:
+            self.marked = []
+            self.flash("Selection cleared")
+
+    def key_settings(self, k):
+        rows = self.setting_rows()
+        key = rows[min(self.row, len(rows) - 1)][0]
+        if k in ("up", "k"):
+            self.row = max(0, self.row - 1)
+        elif k in ("down", "j"):
+            self.row = min(len(rows) - 1, self.row + 1)
+        elif k in ("left", "h"):
+            self.change(key, -1)
+        elif k in ("right", "l"):
+            self.change(key, +1)
+        elif k in ("enter", "space"):
+            if key == "start":
+                self.start()
+            elif key in ("speed", "length", "out"):
+                self.begin_edit(key)
+            else:
+                self.change(key, +1)
+        elif key in ("speed", "length") and len(k) == 1 and (k.isdigit() or k == "."):
+            self.begin_edit(key, initial=k)   # just start typing a number
+        elif k in ("esc", "backspace"):
+            self.focus = "files"
+
+    def key_render(self, k):
+        enc = self.enc
+        if not enc.finished:
+            if k in ("esc", "q", "ctrl-c", "c"):
+                self.ask("Stop rendering?", ["The video being made right now is thrown away.",
+                                             "Ones that already finished are kept."],
+                         yes=enc.cancel, yes_label="stop", no_label="keep going")
+            return
+        done = [p for p in enc.plans if p.status == "done"]
+        if k in ("q", "ctrl-c"):
+            self.quit = True
+        elif k in ("enter", "esc", "b", "backspace"):
+            self.back_to_browse()
+        elif k == "p" and done:
+            self.open_external(done[-1].out)
+        elif k == "o" and done:
+            self.open_external(done[-1].out.parent)
+
+    # ── drawing ──
+    def draw(self):
+        scr = self.scr
+        scr.erase()
+        H, W = scr.getmaxyx()
+        self.cursor_at = None
+        if H < 16 or W < 64:
+            msg = "Make the terminal a bit bigger"
+            self.put(H // 2 - 1, max(0, (W - len(msg)) // 2), msg, self.c["yellow"] | self.B)
+            sub = f"need 64×16, now {W}×{H}"
+            self.put(H // 2, max(0, (W - len(sub)) // 2), sub, self.c["grey"])
+            scr.refresh()
+            return
+        self.draw_header(W)
+        if self.screen == "browse":
+            self.draw_browse(H, W)
+        else:
+            self.draw_render(H, W)
+        self.draw_footer(H, W)
+        if self.modal:
+            self.draw_modal(H, W)
+        try:
+            if self.cursor_at and not self.modal:
+                curses.curs_set(1)
+                scr.move(*self.cursor_at)
+            else:
+                curses.curs_set(0)
+        except curses.error:
+            pass
+        scr.refresh()
+
+    def draw_header(self, W):
+        self.put(0, 1, "▶▶ timelapse", self.c["accent"] | self.B)
+        if self.screen == "browse":
+            right = clip_left(tilde(self.cwd), W - 20)
+        elif not self.enc.finished:
+            n = len(self.enc.plans)
+            right = "rendering" + (f" {self.enc.cur + 1} of {n}" if n > 1 else "")
+        else:
+            right = "finished"
+        self.put(0, W - 1 - swidth(right), right, self.c["grey"])
+        self.put(1, 0, "─" * W, self.c["grey"])
+
+    def draw_browse(self, H, W):
+        top, bottom = 2, H - 3
+        rw = min(54, max(42, W * 2 // 5))
+        lw = W - rw - 1
+        for y in range(top, bottom + 1):
+            self.put(y, lw, "│", self.c["grey"])
+        self.draw_files(top, bottom, 0, lw)
+        self.draw_settings(top, bottom, lw + 2, rw - 3)
+
+    def draw_files(self, top, bottom, x0, w):
+        f = self.focus == "files"
+        B = self.B
+        self.put(top, x0 + 2, "VIDEOS", (self.c["accent"] if f else self.c["grey"]) | B)
+        if self.marked:
+            t = f"{len(self.marked)} selected"
+            self.put(top, x0 + w - 1 - len(t), t, self.c["green"] | B)
+        y0 = top + 1
+        vis = bottom - y0 + 1
+        if self.cur < self.top:
+            self.top = self.cur
+        if self.cur >= self.top + vis:
+            self.top = self.cur - vis + 1
+        self.top = max(0, min(self.top, max(0, len(self.entries) - vis)))
+        marked = set(self.marked)
+        wide = w >= 52
+        for i in range(vis):
+            idx = self.top + i
+            if idx >= len(self.entries):
+                break
+            e, y = self.entries[idx], y0 + i
+            sel = idx == self.cur
+            hl = (self.c["cyan"] | curses.A_REVERSE) if sel and f else 0
+            if hl:
+                self.put(y, x0, " " * w, hl)
+            is_marked = str(e.path) in marked
+            mk = "●" if is_marked else ("›" if sel else " ")
+            self.put(y, x0 + 1, mk, hl or ((self.c["green"] if is_marked else self.c["accent"]) | B))
+            if e.is_dir:
+                label = "↰ .." if e.up else clean(e.name) + "/"
+                self.put(y, x0 + 3, label, hl | B if hl else self.c["blue"] | B, w - 4)
+                continue
+            info = self.prober.get(e.path)
+            size = fmt_size(e.size, short=True)
+            if info is None:
+                meta = f"{'…':>7}  {'':>5}  {size:>5}" if wide else "…"
+            elif not info.ok:
+                meta = f"{'not a video':>14}  {size:>5}" if wide else "?"
+            else:
+                d = clock(info.dur) if info.dur > 0 else "?"
+                meta = f"{d:>7}  {res_label(info.w, info.h):>5}  {size:>5}" if wide else d
+            mx = x0 + w - 1 - swidth(meta)
+            self.put(y, x0 + 3, clean(e.name), hl | (B if sel else 0), mx - x0 - 4)
+            self.put(y, mx, meta, hl or self.c["grey"])
+        shown = min(vis, len(self.entries) - self.top)
+        if not any(not e.is_dir for e in self.entries) and shown < vis:
+            self.put(y0 + shown + (1 if shown else 0), x0 + 3, "no videos in this folder", self.c["grey"])
+
+    def draw_settings(self, top, bottom, x, w):
+        f = self.focus == "settings"
+        B, c = self.B, self.c
+        self.put(top, x, "SETTINGS", (c["accent"] if f else c["grey"]) | B)
+        rows = self.setting_rows()
+        self.row = min(self.row, len(rows) - 1)
+        y, lbl = top + 1, 13
+        tg = self.targets()
+        for i, (key, label, value, cyc) in enumerate(rows):
+            on = f and i == self.row
+            if key == "start":
+                y += 1
+                n = len(tg)
+                text = " ▶  Render " if n <= 1 else f" ▶  Render {n} videos "
+                if not tg:
+                    attr = c["grey"] | (curses.A_REVERSE if on else 0)
+                else:
+                    attr = c["green"] | B | (curses.A_REVERSE if on else 0)
+                self.put(y, x + 2, text if on or not tg else f"[{text}]", attr)
+                y += 1
+                continue
+            self.put(y, x, "▸" if on else " ", c["accent"] | B)
+            self.put(y, x + 2, label, (c["cyan"] | B) if on else c["grey"])
+            vx = x + 2 + lbl
+            vw = x + w - vx
+            if self.edit and self.edit["key"] == key:
+                self.draw_editor(y, vx, vw)
+            elif cyc and on:
+                xx = self.put(y, vx, "‹ ", c["cyan"] | B)
+                xx = self.put(y, xx, value, B)
+                self.put(y, xx, " ›", c["cyan"] | B)
+            else:
+                dim = key == "out" and len(tg) != 1
+                self.put(y, vx + 2, value, c["grey"] if dim else (B if on else 0), vw - 2)
+            y += 1
+        self.draw_preview(y + 1, bottom, x, w)
+
+    def draw_editor(self, y, x, w):
+        e = self.edit
+        fw = max(6, w - 1)
+        buf, pos = e["buf"], e["pos"]
+        off = max(0, pos - fw + 2)
+        self.put(y, x, " " * fw, self.c["cyan"] | curses.A_UNDERLINE)
+        self.put(y, x + 1, buf[off:], curses.A_BOLD | curses.A_UNDERLINE | self.c["cyan"], fw - 1)
+        self.cursor_at = (y, x + 1 + swidth(buf[off:pos]))
+
+    def draw_preview(self, y, bottom, x, w):
+        if y > bottom - 1:
+            return
+        c, B = self.c, self.B
+        self.put(y, x, "PREVIEW", c["grey"] | B)
+        y += 1
+        tg = self.targets()
+        lines = []
+        def timeline(din, dout, suffix=""):
+            lab = max(swidth(fmt_dur(din) + suffix), swidth(fmt_dur(dout) + suffix))
+            bw = max(6, w - 8 - lab)
+            ob = max(1, round(bw * dout / din)) if din > 0 else 1
+            return [[("in   ", c["grey"]), ("━" * bw, c["blue"]), ("  " + fmt_dur(din) + suffix, B)],
+                    [("out  ", c["grey"]), ("━" * ob, c["green"] | B), (" " * (bw - ob), 0),
+                     ("  " + fmt_dur(dout) + suffix, c["green"] | B)]]
+
+        if not tg:
+            lines = [[("Pick a video on the left.", c["grey"])],
+                     [("enter", c["accent"] | B), (" picks one, ", c["grey"]),
+                      ("space", c["accent"] | B), (" selects several", c["grey"])]]
+        elif len(tg) == 1:
+            plan = self.plan_for(tg[0])
+            if plan is None:
+                lines = [[(SPINNER[int(time.time() * 10) % 10] + " reading video…", c["grey"])]]
+            elif not plan.info.ok:
+                lines = [[(clean(tg[0].name), B)], [("✗ " + plan.err, c["red"])]]
+            else:
+                i = plan.info
+                lines = [[(clean(tg[0].name), B)], [(in_meta(i), c["grey"])], []]
+                if plan.err:
+                    lines.append([("✗ " + plan.err, c["red"] | B)])
+                else:
+                    if i.dur > 0:
+                        lines += timeline(i.dur, plan.odur)
+                    lines.append([])
+                    lines.append([(f"{plan.ow}×{plan.oh} · {num(plan.ofps_n)} fps · ", c["grey"]),
+                                  (f"{num(plan.speed, 1)}× faster", c["accent"] | B)])
+        else:
+            plans = [self.plan_for(p) for p in tg]
+            ready = [p for p in plans if p]
+            good = [p for p in ready if not p.err]
+            lines = [[(f"{len(tg)} videos selected", B)], []]
+            if good:
+                din = sum(p.info.dur for p in good)
+                dout = sum(p.odur for p in good)
+                if din > 0:
+                    lines += timeline(din, dout, " total")
+            bad = [p for p in ready if p.err]
+            if bad:
+                lines += [[], [(f"✗ {len(bad)} can't be made: ", c["red"] | B),
+                               (f"{clean(bad[0].src.name)}: {bad[0].err}", c["red"])]]
+            if len(ready) < len(plans):
+                lines.append([(f"{SPINNER[int(time.time() * 10) % 10]} reading {len(plans) - len(ready)} more…",
+                               c["grey"])])
+        for parts in lines:
+            if y > bottom:
+                break
+            xx = x
+            for text, attr in parts:
+                xx = self.put(y, xx, text, attr, x + w - xx)
+            y += 1
+
+    def draw_render(self, H, W):
+        enc, c, B = self.enc, self.c, self.B
+        plans, n = enc.plans, len(enc.plans)
+        x, w, y, bottom = 3, W - 6, 3, H - 3
+        now = time.time()
+        spin = SPINNER[int(now * 10) % 10]
+        if not enc.finished:
+            p = plans[enc.cur]
+            if n > 1:
+                self.put(y, x, f"VIDEO {enc.cur + 1} OF {n}", c["grey"] | B)
+                y += 1
+            xx = self.put(y, x, clean(p.src.name), B)
+            self.put(y, xx, "  →  " + clean(p.out.name), c["grey"])
+            y += 1
+            self.put(y, x, f"{in_meta(p.info)}  →  {fmt_dur(p.odur)} at {num(p.speed, 1)}×", c["grey"])
+            y += 1
+            extras = [f"{p.ow}×{p.oh}", f"{num(p.ofps_n)} fps", f"{self.s.quality} quality"]
+            if "tblend" in p.vf:
+                extras.append("motion blur")
+            self.put(y, x, " · ".join(extras), c["grey"])
+            y += 2
+            if p.odur > 0:
+                self.bar(y, x, w - 6, p.p, c["cyan"] | B)
+                self.put(y, x + w - 4, f"{int(p.p * 100):3d}%", B)
+            else:
+                self.put(y, x, spin + " working…", c["cyan"])
+            y += 1
+            el = now - p.t0 if p.t0 else 0
+            info = f"{clock(el)} elapsed"
+            if p.p >= 0.01:
+                info += f"  ·  about {clock(el * (1 - p.p) / p.p)} left"
+            self.put(y, x, info, c["grey"])
+            y += 2
+            if n > 1:
+                weights = [max(q.odur, 0.001) for q in plans]
+                donew = sum(wt for q, wt in zip(plans, weights) if q.status in ("done", "failed", "cancelled"))
+                o = (donew + weights[enc.cur] * p.p) / sum(weights)
+                self.put(y, x, "ALL VIDEOS", c["grey"] | B)
+                y += 1
+                self.bar(y, x, w - 6, o, c["accent"] | B)
+                self.put(y, x + w - 4, f"{int(o * 100):3d}%", B)
+                y += 1
+                ela = now - enc.t0
+                info = f"{clock(ela)} elapsed"
+                if o >= 0.01:
+                    info += f"  ·  about {clock(ela * (1 - o) / o)} left"
+                self.put(y, x, info, c["grey"])
+                y += 2
+        else:
+            done = [q for q in plans if q.status == "done"]
+            failed = [q for q in plans if q.status == "failed"]
+            canc = [q for q in plans if q.status == "cancelled"]
+            if n == 1 and canc:
+                self.put(y, x, "⏹ Stopped", c["yellow"] | B)
+            elif len(done) == n:
+                xx = self.put(y, x, "✓ " + ("Done" if n == 1 else f"All {n} done"), c["green"] | B)
+                self.put(y, xx, f"  ·  took {fmt_dur(enc.took)}", c["grey"])
+            else:
+                xx = x
+                for items, label, attr in ((done, "✓ {} done", c["green"]), (failed, "✗ {} failed", c["red"]),
+                                           (canc, "⏹ {} cancelled", c["yellow"])):
+                    if items:
+                        xx = self.put(y, xx, label.format(len(items)) + "   ", attr | B)
+            y += 2
+            if n == 1:
+                p = plans[0]
+                if p.status == "done":
+                    self.put(y, x, "Saved to", c["grey"])
+                    self.put(y + 1, x, tilde(p.out), B)
+                    self.put(y + 2, x, f"{fmt_size(p.size)} · {p.ow}×{p.oh} · {fmt_dur(p.odur)} long", c["grey"])
+                elif p.status == "failed":
+                    self.put(y, x, "ffmpeg said:", c["grey"])
+                    for i, ln in enumerate(textwrap.wrap(p.msg, w)[:bottom - y - 1]):
+                        self.put(y + 1 + i, x, ln, c["red"])
+                elif p.status == "cancelled":
+                    self.put(y, x, "Nothing was saved.", c["grey"])
+                return
+        if n > 1:
+            self.put(y, x, "RESULTS" if enc.finished else "QUEUE", c["grey"] | B)
+            y += 1
+            avail = bottom - y + 1
+            if avail <= 0:
+                return
+            first = max(0, min(enc.cur - avail // 2, n - avail))
+            namew = min(36, w // 2 - 4)
+            for q in plans[first:first + avail]:
+                icon, attr, status = {
+                    "waiting": ("·", c["grey"], "waiting"),
+                    "running": (spin, c["cyan"] | B, f"rendering {int(q.p * 100)}%"),
+                    "done": ("✓", c["green"] | B,
+                             f"→ {clean(q.out.name)}  {fmt_size(q.size)}  ({fmt_dur(q.took)})"),
+                    "failed": ("✗", c["red"] | B, q.msg),
+                    "cancelled": ("⏹", c["yellow"], "cancelled"),
+                }[q.status]
+                self.put(y, x, icon, attr)
+                self.put(y, x + 2, clean(q.src.name), B if q.status == "running" else 0, namew)
+                self.put(y, x + 4 + namew, status, attr if q.status in ("failed", "running") else c["grey"],
+                         w - namew - 4)
+                y += 1
+
+    def footer_hints(self):
+        if self.modal:
+            return self.modal["hints"]
+        if self.edit:
+            ex = {"speed": ("e.g.", "12  12x  250"), "length": ("e.g.", "45s  2m  1m30s  1:30"),
+                  "out": ("empty", "= automatic name")}[self.edit["key"]]
+            return [("enter", "ok"), ("esc", "cancel"), ex]
+        if self.screen == "render":
+            if not self.enc.finished:
+                return [("esc", "stop")]
+            if any(p.status == "done" for p in self.enc.plans):
+                return [("p", "play"), ("o", "open folder"), ("enter", "back"), ("q", "quit")]
+            return [("enter", "back"), ("q", "quit")]
+        if self.focus == "files":
+            return [("↑↓", "move"), ("enter", "pick"), ("space", "select"), ("a", "all"), ("⌫", "up a folder"),
+                    ("tab", "settings"), ("r", "render"), ("q", "quit")]
+        key = self.setting_rows()[self.row][0]
+        enter = {"speed": "type a speed", "length": "type a length", "out": "rename", "start": "render"}.get(key, "change")
+        hints = [("↑↓", "move"), ("←→", "change"), ("enter", enter)]
+        if key == "out":
+            hints[1] = ("←", "automatic name")
+        return hints + [("tab", "files"), ("r", "render"), ("q", "quit")]
+
+    def draw_footer(self, H, W):
+        c, B = self.c, self.B
+        if self.flash_msg:
+            text, kind = self.flash_msg[:2]
+            icon, attr = {"err": ("✗ ", c["red"]), "warn": ("! ", c["yellow"])}.get(kind, ("› ", c["cyan"]))
+            self.put(H - 2, 0, "─" * W, c["grey"])
+            self.put(H - 2, 1, f" {icon}{text} ", attr | B)
+        else:
+            self.put(H - 2, 0, "─" * W, c["grey"])
+        x = 1
+        for key, desc in self.footer_hints():
+            need = swidth(key) + 1 + swidth(desc)
+            if x + need >= W:
+                break
+            x = self.put(H - 1, x, key, c["accent"] | B)
+            x = self.put(H - 1, x + 1, desc, c["grey"]) + 3
+
+    def draw_modal(self, H, W):
+        m, c, B = self.modal, self.c, self.B
+        lines = m["lines"]
+        bw = min(W - 4, max(44, max(swidth(s) for s in lines) + 6, swidth(m["title"]) + 8))
+        bh = len(lines) + 5
+        y0, x0 = max(0, (H - bh) // 2), (W - bw) // 2
+        a = c["accent"] | B
+        self.put(y0, x0, "╭" + "─" * (bw - 2) + "╮", a)
+        for i in range(1, bh - 1):
+            self.put(y0 + i, x0, "│" + " " * (bw - 2) + "│", a)
+        self.put(y0 + bh - 1, x0, "╰" + "─" * (bw - 2) + "╯", a)
+        self.put(y0, x0 + 3, f" {m['title']} ", a)
+        for i, ln in enumerate(lines):
+            self.put(y0 + 2 + i, x0 + 3, ln, 0, bw - 6)
+        xx = x0 + 3
+        for key, desc in m["hints"]:
+            xx = self.put(y0 + bh - 2, xx, key, a)
+            xx = self.put(y0 + bh - 2, xx + 1, desc, c["grey"]) + 3
+
+
+# ─── entry point ─────────────────────────────────────────────────────────────
+
+def main():
+    args = sys.argv[1:]
+    if any(a in ("-h", "--help") for a in args):
+        print(__doc__.strip())
+        return 0
+    for tool in ("ffmpeg", "ffprobe"):
+        if not shutil.which(tool):
+            print(f"✗ {tool} isn't installed. Install it with:  sudo pacman -S ffmpeg", file=sys.stderr)
+            return 1
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print("✗ timelapse-tui needs an interactive terminal. For scripts, use `timelapse`.", file=sys.stderr)
+        return 1
+
+    start, pre = Path.cwd(), []
+    for a in args:
+        p = Path(os.path.expanduser(a))
+        if p.is_dir():
+            start = p
+        elif p.is_file():
+            pre.append(Path(os.path.abspath(p)))
+        else:
+            print(f"✗ Not found: {a}", file=sys.stderr)
+            return 1
+    if pre:
+        start = pre[0].parent
+
+    def bye(*_):
+        raise SystemExit(130)
+
+    signal.signal(signal.SIGTERM, bye)
+    signal.signal(signal.SIGHUP, bye)
+
+    holder = {}
+
+    def run(scr):
+        app = holder["app"] = App(scr, start, pre)
+        app.loop()
+
+    try:
+        curses.wrapper(run)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        app = holder.get("app")
+        if app and app.enc and app.enc.is_alive():
+            app.enc.cancel()
+            app.enc.join(8)
+            print("⏹  Rendering stopped, unfinished video removed.")
+    app = holder.get("app")
+    if app and app.made:
+        print()
+        for out, size in app.made:
+            print(f"  ✓ {tilde(out)}  ({fmt_size(size)})")
+        print()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

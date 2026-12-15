@@ -1,0 +1,457 @@
+#!/usr/bin/env bash
+#
+#   timelapse — turn any video into a timelapse
+#
+#     timelapse video.mp4          10× faster (default)
+#     timelapse video.mp4 50       50× faster
+#     timelapse video.mp4 30s      squeeze the whole video into 30 seconds
+#     timelapse                    interactive: asks for the file and speed
+#     timelapse --help             all options
+#
+#   Needs ffmpeg  (sudo pacman -S ffmpeg)
+#
+set -uo pipefail
+
+DEFAULT_SPEED=10
+MAX_AUTO_FPS=60
+
+# ─── look ────────────────────────────────────────────────────────────────────
+IS_TTY=0; [[ -t 1 ]] && IS_TTY=1
+if (( IS_TTY )) && [[ -z ${NO_COLOR:-} ]]; then
+  BOLD=$'\e[1m' DIM=$'\e[2m' RST=$'\e[0m' GREY=$'\e[90m'
+  RED=$'\e[31m' GREEN=$'\e[32m' YELLOW=$'\e[33m' MAGENTA=$'\e[35m' CYAN=$'\e[36m'
+else
+  BOLD='' DIM='' RST='' GREY='' RED='' GREEN='' YELLOW='' MAGENTA='' CYAN=''
+fi
+
+note()   { printf '  %s%s%s\n' "$DIM" "$*" "$RST"; }
+warn()   { printf '  %s!%s %s\n' "$YELLOW$BOLD" "$RST" "$*" >&2; }
+err()    { printf '  %s✗%s %s\n' "$RED$BOLD" "$RST" "$*" >&2; }
+die()    { echo >&2; err "$*"; echo >&2; exit 1; }
+row()    { printf '  %s%-7s%s %s\n' "$DIM" "$1" "$RST" "$2"; }
+banner() { printf '\n  %s▶▶ timelapse%s\n' "$BOLD$MAGENTA" "$RST"; }
+
+usage() {
+  cat <<EOF
+
+  ${BOLD}${MAGENTA}▶▶ timelapse${RST}  turn any video into a timelapse
+
+  ${BOLD}USAGE${RST}
+    timelapse ${CYAN}<video...>${RST} [${CYAN}speed${RST} | ${CYAN}length${RST}] [options]
+    timelapse                         ${DIM}# opens the full-screen app${RST}
+    timelapse ~/Videos                ${DIM}# ...starting in a folder${RST}
+
+  ${BOLD}EXAMPLES${RST}
+    timelapse drive.mp4               ${DIM}# 10× faster (default)${RST}
+    timelapse drive.mp4 50            ${DIM}# 50× faster${RST}
+    timelapse drive.mp4 30s           ${DIM}# fit the whole video into 30 seconds${RST}
+    timelapse drive.mp4 1m30s         ${DIM}# ...or 1:30, 90s, 2m${RST}
+    timelapse *.mov 20 -r 1080        ${DIM}# batch: 20×, scaled down to 1080p${RST}
+    timelapse sky.mp4 100 --smooth    ${DIM}# blend frames for a motion-blur look${RST}
+
+  ${BOLD}OPTIONS${RST}
+    -s, --speed N        speed multiplier: 10, 10x, 2.5     ${DIM}[10]${RST}
+    -d, --duration T     target length instead: 30s, 2m, 1:30
+    -o, --output FILE    output path (.mp4 .mov .mkv)       ${DIM}[<name>_timelapse_<N>x.mp4]${RST}
+    -f, --fps N          output frame rate                  ${DIM}[same as input, max 60]${RST}
+    -r, --res RES        scale down: 720, 1080, 1440, 4k    ${DIM}[original]${RST}
+    -q, --quality Q      low | medium | high | max          ${DIM}[high]${RST}
+    -m, --smooth         motion blur: blend the skipped frames together
+    -y, --yes            overwrite existing files without asking
+    -t, --tui            open the full-screen app (with these videos selected)
+    -h, --help           show this help
+
+  ${DIM}Audio is dropped (sped-up audio is just noise). Output is H.264 and plays anywhere.
+  Ctrl+C cancels cleanly; no half-written files are left behind.${RST}
+
+EOF
+}
+
+# ─── helpers ─────────────────────────────────────────────────────────────────
+gt()        { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a + 0 > b + 0) }'; }
+calc_frac() { awk -v f="$1" 'BEGIN { n = split(f, p, "/"); v = (n == 2 ? (p[2] + 0 ? p[1] / p[2] : 0) : f + 0); printf "%.6f", v }'; }
+num()       { awk -v x="$1" 'BEGIN { r = sprintf("%.2f", x); sub(/\.?0+$/, "", r); print r }'; }
+now_us()    { local t=${EPOCHREALTIME/[.,]/}; printf '%s' "$t"; }
+
+fmt_dur() {   # seconds → "1h 02m 03s" | "12m 34s" | "45s" | "4.5s"
+  awk -v s="$1" 'BEGIN {
+    if (s < 10) { r = sprintf("%.1fs", s); sub(/\.0s$/, "s", r); print r; exit }
+    s = int(s + 0.5); h = int(s / 3600); m = int((s % 3600) / 60); x = s % 60
+    if (h) printf "%dh %02dm %02ds\n", h, m, x
+    else if (m) printf "%dm %02ds\n", m, x
+    else printf "%ds\n", x }'
+}
+
+clock() {     # whole seconds → m:ss or h:mm:ss
+  local s=$1
+  if (( s >= 3600 )); then printf '%d:%02d:%02d' $((s / 3600)) $((s % 3600 / 60)) $((s % 60))
+  else printf '%d:%02d' $((s / 60)) $((s % 60)); fi
+}
+
+parse_speed() {   # "10" "10x" "2.5×" → 10 / 2.5
+  local v=${1%×}
+  [[ $v =~ ^([0-9]+(\.[0-9]+)?|\.[0-9]+)[xX]?$ ]] || return 1
+  printf '%s' "${BASH_REMATCH[1]}"
+}
+
+parse_time() {    # "30s" "2m" "1m30s" "2min" "1:30" "1:02:03" "90" → seconds
+  local t=${1,,} n='([0-9]+(\.[0-9]+)?)' r
+  if [[ $t =~ ^([0-9]+):([0-9]+(\.[0-9]+)?)$ ]]; then
+    r=$(awk -v m="${BASH_REMATCH[1]}" -v s="${BASH_REMATCH[2]}" 'BEGIN { print m * 60 + s }')
+  elif [[ $t =~ ^([0-9]+):([0-9]+):([0-9]+(\.[0-9]+)?)$ ]]; then
+    r=$(awk -v h="${BASH_REMATCH[1]}" -v m="${BASH_REMATCH[2]}" -v s="${BASH_REMATCH[3]}" 'BEGIN { print h * 3600 + m * 60 + s }')
+  elif [[ -n $t && $t =~ ^(${n}h)?(${n}m(in)?)?(${n}s?)?$ ]]; then
+    r=$(awk -v h="${BASH_REMATCH[2]:-0}" -v m="${BASH_REMATCH[5]:-0}" -v s="${BASH_REMATCH[9]:-0}" 'BEGIN { print h * 3600 + m * 60 + s }')
+  else
+    return 1
+  fi
+  gt "$r" 0 || return 1
+  printf '%s' "$r"
+}
+
+clean_path() {    # tidy up typed / drag-and-dropped paths
+  local p=$1
+  p=${p#"${p%%[![:space:]]*}"}; p=${p%"${p##*[![:space:]]}"}
+  [[ ${#p} -ge 2 && ( $p == \'*\' || $p == \"*\" ) ]] && p=${p:1:-1}
+  if [[ $p == file://* ]]; then p=${p#file://}; p=$(printf '%b' "${p//%/\\x}"); fi
+  [[ $p == "~" ]] && p=$HOME
+  [[ $p == "~/"* ]] && p=$HOME/${p:2}
+  printf '%s' "$p"
+}
+
+# ─── progress bar ────────────────────────────────────────────────────────────
+BAR_W=40
+if (( IS_TTY )); then
+  cols=$(tput cols 2>/dev/null || echo 80)
+  (( BAR_W = cols - 34, BAR_W > 40 ? BAR_W = 40 : 0, BAR_W < 10 ? BAR_W = 10 : 0 ))
+fi
+
+draw_bar() {   # out_time_us  expected_us  start_us  state(continue|end)
+  local t=$1 total=$2 t0=$3 state=$4
+  local el=$(( ($(now_us) - t0) / 1000000 )) pm=0 info
+  if [[ $state == end ]]; then pm=1000
+  elif (( total > 0 )); then pm=$(( t * 1000 / total )); (( pm > 999 )) && pm=999
+  fi
+  local halves=$(( pm * BAR_W * 2 / 1000 ))
+  local full=$(( halves / 2 )) tip=$(( halves % 2 ))
+  local rest=$(( BAR_W - full - tip )) done_s rest_s tip_s=''
+  printf -v done_s '%*s' "$full" ''; done_s=${done_s// /━}
+  printf -v rest_s '%*s' "$rest" ''; rest_s=${rest_s// /━}
+  (( tip )) && tip_s='╸'
+  local color=$CYAN; (( pm == 1000 )) && color=$GREEN
+
+  if (( total == 0 && pm < 1000 )); then info="$(clock "$el") · $(clock $(( t / 1000000 ))) made"
+  elif (( pm >= 10 && pm < 1000 )); then info="$(clock "$el") · ~$(clock $(( el * (1000 - pm) / pm ))) left"
+  else info=$(clock "$el"); fi
+
+  printf '\r\e[K  %s%s%s%s%s%s %3d%%  %s%s%s' \
+    "$color" "$done_s" "$tip_s" "$GREY" "$rest_s" "$RST" $(( pm / 10 )) "$DIM" "$info" "$RST"
+}
+
+read_progress() {   # parses ffmpeg -progress output from stdin
+  local total=$1 t0=$2 key val t=0
+  while IFS='=' read -r key val; do
+    case $key in
+      out_time_us) [[ $val =~ ^[0-9]+$ ]] && t=$val ;;
+      progress)    (( IS_TTY )) && draw_bar "$t" "$total" "$t0" "$val" ;;
+    esac
+  done
+}
+
+# ─── cleanup / Ctrl+C ────────────────────────────────────────────────────────
+CUR_TMP='' CUR_LOG=''
+cleanup() {
+  (( IS_TTY )) && printf '\e[?25h'
+  [[ -n $CUR_TMP ]] && rm -f -- "$CUR_TMP"
+  [[ -n $CUR_LOG ]] && rm -f -- "$CUR_LOG"
+}
+on_int() {
+  (( IS_TTY )) && printf '\r\e[K'
+  cleanup; trap - EXIT
+  printf '\n  %s⏹  Cancelled%s\n\n' "$YELLOW$BOLD" "$RST" >&2
+  exit 130
+}
+trap cleanup EXIT
+trap on_int INT TERM
+
+# ─── one video ───────────────────────────────────────────────────────────────
+# returns 0 = done, 1 = failed, 2 = skipped
+process() {
+  local in=$1 idx=$2 total=$3 name=${1##*/}
+
+  (( total > 1 )) && printf '\n  %s[%d/%d]%s\n' "$BOLD$CYAN" "$idx" "$total" "$RST"
+  echo
+
+  [[ -f $in ]] || { err "Not found: $in"; return 1; }
+  [[ -r $in ]] || { err "Can't read: $in"; return 1; }
+
+  # probe ---------------------------------------------------------------------
+  local probe w='' h='' afr='' rfr='' rot=0 dur='' k v
+  probe=$(ffprobe -v error -select_streams v:0 \
+            -show_entries stream=width,height,avg_frame_rate,r_frame_rate:stream_side_data=rotation:format=duration \
+            -of default=nw=1 -i "file:$in" 2>/dev/null)
+  while IFS='=' read -r k v; do
+    case $k in
+      width) w=$v ;; height) h=$v ;; avg_frame_rate) afr=$v ;;
+      r_frame_rate) rfr=$v ;; rotation) rot=$v ;; duration) dur=$v ;;
+    esac
+  done <<< "$probe"
+
+  [[ $w =~ ^[0-9]+$ && $h =~ ^[0-9]+$ ]] || { err "$name: no video stream found (is it a video?)"; return 1; }
+  case ${rot#-} in 90|270) k=$w; w=$h; h=$k ;; esac
+  [[ $dur =~ ^[0-9]+(\.[0-9]+)?$ ]] || dur=0
+
+  local fps_frac=$afr fps
+  [[ -z $fps_frac || $fps_frac == 0/0 ]] && fps_frac=$rfr
+  fps=$(calc_frac "${fps_frac:-0}")
+
+  # speed ---------------------------------------------------------------------
+  local speed=${SPEED:-$DEFAULT_SPEED}
+  if [[ -n $TARGET ]]; then
+    gt "$dur" 0 || { err "$name: can't read its length, give a speed instead (e.g. 20x)"; return 1; }
+    gt "$dur" "$TARGET" || { err "$name is only $(fmt_dur "$dur") long; pick a shorter target than $(fmt_dur "$TARGET")"; return 1; }
+    speed=$(awk -v d="$dur" -v t="$TARGET" 'BEGIN { printf "%.6f", d / t }')
+  fi
+
+  # output frame rate ---------------------------------------------------------
+  local ofps
+  if   [[ -n $OUT_FPS ]];              then ofps=$OUT_FPS
+  elif gt "$fps" "$MAX_AUTO_FPS";      then ofps=$MAX_AUTO_FPS
+  elif gt "$fps" 0;                    then ofps=$fps_frac
+  else                                      ofps=30
+  fi
+  local ofps_n; ofps_n=$(calc_frac "$ofps")
+  local odur; odur=$(awk -v d="$dur" -v s="$speed" 'BEGIN { printf "%.6f", d / s }')
+
+  if gt "$dur" 0 && ! gt "$(awk -v d="$odur" -v f="$ofps_n" 'BEGIN { print d * f }')" 1; then
+    err "$name: at $(num "$speed")× the result would be less than one frame, use a lower speed"; return 1
+  fi
+
+  # filters -------------------------------------------------------------------
+  local vf=() ow=$w oh=$h scale_note=''
+  if (( SMOOTH )); then
+    # average 2^k consecutive frames (cheap halving cascade) before dropping frames
+    local blend
+    blend=$(awk -v s="$speed" -v f="$fps" -v o="$ofps_n" \
+      'BEGIN { n = (f > 0 ? s * f / o : s); k = 0; while (2 ^ (k + 1) <= n && k < 8) k++; print k }')
+    for (( k = 0; k < blend; k++ )); do vf+=("tblend=all_mode=average" "framestep=2"); done
+  fi
+  vf+=("setpts=(PTS-STARTPTS)/$speed" "fps=$ofps")
+  local short=$(( w < h ? w : h ))   # "1080p" = short side, so portrait clips work too
+  if [[ -n $RES ]] && (( RES < short )); then
+    if (( w >= h )); then oh=$RES; ow=$(( (w * RES / h + 1) / 2 * 2 )); vf+=("scale=-2:$RES:flags=lanczos")
+    else                  ow=$RES; oh=$(( (h * RES / w + 1) / 2 * 2 )); vf+=("scale=$RES:-2:flags=lanczos")
+    fi
+  elif [[ -n $RES ]]; then
+    scale_note=" ${DIM}(already ${short}p, not upscaled)${RST}"
+  fi
+  if (( ow % 2 || oh % 2 )); then   # H.264 needs even dimensions
+    vf+=("scale=trunc(iw/2)*2:trunc(ih/2)*2"); ow=$(( ow / 2 * 2 )); oh=$(( oh / 2 * 2 ))
+  fi
+  vf+=("format=yuv420p")
+  local filter; filter=$(IFS=,; printf '%s' "${vf[*]}")
+
+  local crf
+  case $QUALITY in low) crf=28 ;; medium) crf=23 ;; high) crf=18 ;; max) crf=14 ;; esac
+
+  # output path ---------------------------------------------------------------
+  local out
+  if [[ -n $OUTPUT ]]; then out=$OUTPUT
+  else
+    local dir=.; [[ $in == */* ]] && dir=${in%/*}
+    local base=${name%.*}
+    out="$dir/${base}_timelapse_$(num "$(awk -v s="$speed" 'BEGIN { printf "%.1f", s }')")x.mp4"
+    [[ $dir == . ]] && out=${out#./}
+  fi
+  local ext=${out##*.}; ext=${ext,,}
+  local mux=()
+  case $ext in
+    mp4|m4v|mov) mux=(-movflags +faststart) ;;
+    mkv) ;;
+    *) err "Output must end in .mp4, .mov or .mkv (got: ${out##*/})"; return 1 ;;
+  esac
+  if [[ -e $out && $(realpath -- "$out") == $(realpath -- "$in") ]]; then
+    err "Output would overwrite the input: $out"; return 1
+  fi
+
+  # summary -------------------------------------------------------------------
+  local in_meta="${w}×${h}"
+  gt "$fps" 0 && in_meta+=" · $(num "$fps") fps"
+  gt "$dur" 0 && in_meta+=" · $(fmt_dur "$dur")"
+  local speed_line="${BOLD}$(num "$speed")×${RST}"
+  gt "$dur" 0 && speed_line+="  ${DIM}→${RST}  ${BOLD}$(fmt_dur "$odur")${RST}"
+  local extras="$QUALITY quality"
+  (( SMOOTH )) && extras+=" · smooth"
+  extras+=" · no audio"
+
+  row "Input"  "${BOLD}${in}${RST}"
+  row ""       "${DIM}${in_meta}${RST}"
+  row "Speed"  "$speed_line"
+  row "Output" "${BOLD}${out}${RST}"
+  row ""       "${DIM}${ow}×${oh} · $(num "$ofps_n") fps · ${extras}${RST}${scale_note}"
+  echo
+
+  if [[ -e $out ]] && (( ! YES )); then
+    if [[ -t 0 ]] && (( IS_TTY )); then
+      local a
+      read -r -p "  ${YELLOW}${out##*/} already exists.${RST} Overwrite? [y/N] " a
+      [[ ${a,,} == y* ]] || { note "Skipped."; return 2; }
+      echo
+    else
+      err "$out already exists (use -y to overwrite)"; return 1
+    fi
+  fi
+
+  # encode --------------------------------------------------------------------
+  local odir=.; [[ $out == */* ]] && odir=${out%/*}
+  mkdir -p -- "$odir" || { err "Can't create folder: $odir"; return 1; }
+  local oname=${out##*/}
+  local tmp="$odir/.${oname%.*}.partial.$ext"
+  local log; log=$(mktemp "${TMPDIR:-/tmp}/timelapse.XXXXXX")
+  CUR_TMP=$tmp CUR_LOG=$log
+
+  local expected_us t0
+  expected_us=$(awk -v d="$odur" 'BEGIN { printf "%d", d * 1000000 }')
+  t0=$(now_us)
+
+  (( IS_TTY )) && { printf '\e[?25l'; draw_bar 0 "$expected_us" "$t0" continue; }
+  ffmpeg -hide_banner -nostdin -loglevel error -y \
+    -i "file:$in" -map 0:v:0 -map_chapters -1 \
+    -vf "$filter" \
+    -c:v libx264 -preset medium -crf "$crf" "${mux[@]}" \
+    -progress pipe:1 -stats_period 0.25 \
+    "file:$tmp" 2>"$log" | read_progress "$expected_us" "$t0"
+  local rc=${PIPESTATUS[0]}
+  (( IS_TTY )) && printf '\e[?25h'
+
+  if (( rc == 0 )) && [[ -s $tmp ]]; then
+    mv -f -- "$tmp" "$out"
+    CUR_TMP=''
+    (( IS_TTY )) && echo
+    local took size
+    took=$(fmt_dur "$(awk -v a="$t0" -v b="$(now_us)" 'BEGIN { print (b - a) / 1000000 }')")
+    size=$(numfmt --to=iec --suffix=B --format='%.1f' "$(stat -c %s -- "$out")")
+    printf '\n  %s✓ Done%s in %s  %s·%s  %s  %s→%s  %s\n' \
+      "$GREEN$BOLD" "$RST" "$took" "$DIM" "$RST" "$size" "$DIM" "$RST" "$out"
+    rm -f -- "$log"; CUR_LOG=''
+    return 0
+  else
+    (( rc == 255 )) && on_int   # ffmpeg was interrupted (Ctrl+C)
+    (( IS_TTY )) && printf '\r\e[K'
+    rm -f -- "$tmp"; CUR_TMP=''
+    err "ffmpeg failed on $name:"
+    if [[ -s $log ]]; then tail -n 8 -- "$log" | sed 's/^/      /' >&2
+    else note "    (no error message, exit code $rc)"; fi
+    rm -f -- "$log"; CUR_LOG=''
+    return 1
+  fi
+}
+
+# ─── interactive mode ────────────────────────────────────────────────────────
+interactive() {
+  # \001 \002 tell readline the colour codes take no space on screen
+  local b=$'\001'"$BOLD"$'\002' d=$'\001'"$DIM"$'\002' r=$'\001'"$RST"$'\002'
+  local f a v
+  banner; echo
+  while :; do
+    read -e -p "  ${b}Video${r} ${d}(path, Tab completes, drag & drop works)${r}: " f || { echo; exit 130; }
+    f=$(clean_path "$f")
+    [[ -z $f ]] && continue
+    [[ -f $f ]] && break
+    err "Not found: $f"
+  done
+  FILES=("$f")
+  while :; do
+    read -e -p "  ${b}Speed${r} ${d}(e.g. 10, 50x, or a length like 30s, 1m)${r} [${DEFAULT_SPEED}x]: " a || { echo; exit 130; }
+    a=${a//[[:space:]]/}
+    [[ -z $a ]] && break
+    if v=$(parse_speed "$a"); then
+      gt "$v" 1 && { SPEED=$v; break; }
+      err "Speed has to be more than 1×"
+    elif v=$(parse_time "$a"); then
+      TARGET=$v; break
+    else
+      err "Didn't get '$a', try 10, 50x, 30s or 1m"
+    fi
+  done
+}
+
+# ─── arguments ───────────────────────────────────────────────────────────────
+SPEED='' TARGET='' OUTPUT='' OUT_FPS='' RES='' QUALITY=high SMOOTH=0 YES=0 TUI=0
+DIRS=()
+FILES=()
+
+need() { [[ $# -ge 2 && -n $2 ]] || die "$1 needs a value  (see: timelapse --help)"; }
+
+while (( $# )); do
+  [[ $1 == --*=* ]] && set -- "${1%%=*}" "${1#*=}" "${@:2}"
+  case $1 in
+    -h|--help)    usage; exit 0 ;;
+    -s|--speed)   need "$@"; SPEED=$(parse_speed "$2") || die "Bad speed '$2', try 10 or 10x"; shift ;;
+    -d|--duration|--length)
+                  need "$@"; TARGET=$(parse_time "$2") || die "Bad length '$2', try 30s, 2m or 1:30"; shift ;;
+    -o|--output)  need "$@"; OUTPUT=$2; shift ;;
+    -f|--fps)     need "$@"
+                  [[ $2 =~ ^[0-9]+(\.[0-9]+)?$ ]] && gt "$2" 0 || die "Bad fps '$2', try 30 or 60"
+                  OUT_FPS=$2; shift ;;
+    -r|--res)     need "$@"
+                  case ${2,,} in 4k) RES=2160 ;; 2k) RES=1440 ;; *) RES=${2%[pP]} ;; esac
+                  [[ $RES =~ ^[0-9]+$ ]] && (( RES >= 16 )) || die "Bad resolution '$2', try 720, 1080 or 4k"
+                  (( RES % 2 )) && (( RES++ )); shift ;;
+    -q|--quality) need "$@"
+                  case ${2,,} in low|medium|high|max) QUALITY=${2,,} ;; *) die "Quality must be low, medium, high or max" ;; esac
+                  shift ;;
+    -m|--smooth)  SMOOTH=1 ;;
+    -y|--yes)     YES=1 ;;
+    -t|--tui)     TUI=1 ;;
+    -v|--version) echo "timelapse 1.1"; exit 0 ;;
+    --)           shift; FILES+=("$@"); break ;;
+    -*)           if [[ -f $1 ]]; then FILES+=("$1"); else die "Unknown option '$1'  (see: timelapse --help)"; fi ;;
+    *)
+      if [[ -f $1 ]]; then FILES+=("$1")
+      elif v=$(parse_speed "$1"); then SPEED=$v
+      elif [[ $1 == *[hmsHMS:]* ]] && v=$(parse_time "$1"); then TARGET=$v
+      elif [[ -d $1 ]]; then DIRS+=("$1")
+      else die "File not found: $1"
+      fi ;;
+  esac
+  shift
+done
+
+command -v ffmpeg >/dev/null && command -v ffprobe >/dev/null \
+  || die "ffmpeg isn't installed. Install it with:  sudo pacman -S ffmpeg"
+
+[[ -n $SPEED && -n $TARGET ]] && die "Give either a speed (e.g. 20x) or a length (e.g. 30s), not both"
+[[ -n $SPEED ]] && ! gt "$SPEED" 1 && die "Speed has to be more than 1× (got $SPEED)"
+(( ${#FILES[@]} > 1 )) && [[ -n $OUTPUT ]] && die "-o only works with a single video"
+
+# full-screen app: no arguments, a folder, or --tui
+if [[ -t 0 ]] && (( IS_TTY )) && command -v timelapse-tui >/dev/null && command -v python3 >/dev/null; then
+  if (( TUI )) || (( ${#FILES[@]} == 0 )); then exec timelapse-tui "${DIRS[@]}" "${FILES[@]}"; fi
+fi
+(( ${#DIRS[@]} )) && die "'${DIRS[0]}' is a folder, pass the videos inside it (e.g. ${DIRS[0]%/}/*.mp4)"
+
+if (( ${#FILES[@]} == 0 )); then
+  if [[ -t 0 ]] && (( IS_TTY )); then interactive
+  else usage; exit 1; fi
+else
+  banner
+fi
+
+# ─── go ──────────────────────────────────────────────────────────────────────
+n_ok=0 n_fail=0 n_skip=0 i=0
+for f in "${FILES[@]}"; do
+  (( ++i ))
+  process "$f" "$i" "${#FILES[@]}"
+  case $? in 0) (( ++n_ok )) ;; 2) (( ++n_skip )) ;; *) (( ++n_fail )) ;; esac
+done
+
+if (( ${#FILES[@]} > 1 )); then
+  printf '\n  %s──────────────────────────────%s\n  ' "$DIM" "$RST"
+  printf '%s%d done%s' "$GREEN$BOLD" "$n_ok" "$RST"
+  (( n_skip )) && printf '  %s·%s  %d skipped' "$DIM" "$RST" "$n_skip"
+  (( n_fail )) && printf '  %s·%s  %s%d failed%s' "$DIM" "$RST" "$RED$BOLD" "$n_fail" "$RST"
+  echo
+fi
+echo
+(( n_fail == 0 ))

@@ -1,0 +1,2168 @@
+#!/usr/bin/env python3
+"""
+ytdl-tui: a full-screen terminal app for downloading with yt-dlp.
+
+    ytdl-tui                     start empty
+    ytdl-tui URL [URL…]          start by looking up these links
+    ytdl-tui some search words   start with a YouTube search
+
+Paste a link (ctrl-v) or type words to search YouTube, pick what you want,
+choose video or audio on the right, press d. Keys are shown at the bottom.
+
+Settings live in ~/.config/ytdl-tui/settings.json. Downloads that are still
+going when you quit are paused and waiting for you next time.
+Needs yt-dlp and ffmpeg.
+"""
+
+import curses
+import importlib.util
+import json
+import locale
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import unicodedata
+from collections import deque
+from glob import escape as gescape, glob
+from pathlib import Path
+
+os.environ.setdefault("ESCDELAY", "25")
+locale.setlocale(locale.LC_ALL, "")
+
+HOME = str(Path.home())
+CONFIG_FILE = Path(os.environ.get("XDG_CONFIG_HOME") or HOME + "/.config") / "ytdl-tui" / "settings.json"
+QUEUE_FILE = Path(os.environ.get("XDG_STATE_HOME") or HOME + "/.local/state") / "ytdl-tui" / "queue.json"
+SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+SEARCH_N = 30
+HAVE_MUTAGEN = importlib.util.find_spec("mutagen") is not None
+DEVNULL, PIPE, STDOUT = subprocess.DEVNULL, subprocess.PIPE, subprocess.STDOUT
+
+QUALITIES = ["best", 2160, 1440, 1080, 720, 480, 360]
+AUDIO_FORMATS = ["best", "mp3", "m4a", "opus", "flac", "wav"]
+CHOICES = {"kind": ["video", "audio"], "quality": QUALITIES, "container": ["mp4", "mkv"],
+           "audio": AUDIO_FORMATS, "subs": ["off", "en", "en+auto", "all"],
+           "sponsor": ["off", "mark", "cut"], "parallel": [1, 2, 3, 4, 5, 6]}
+SUBS_NAME = {"off": "off", "en": "English", "en+auto": "English + auto", "all": "all languages"}
+SPONSOR_NAME = {"off": "off", "mark": "mark as chapters", "cut": "cut sponsors"}
+AUDIO_NAME = {"best": "original (no re-encode)", "mp3": "mp3", "m4a": "m4a (aac)", "opus": "opus",
+              "flac": "flac (lossless)", "wav": "wav"}
+SB_CUT = "sponsor,selfpromo,interaction"
+
+DEFAULTS = {"kind": "video", "quality": "best", "container": "mp4", "audio": "mp3", "subs": "off",
+            "sponsor": "off", "thumb": True, "video_dir": "~/Videos", "audio_dir": "~/Music",
+            "pl_folder": True, "parallel": 3, "cookies": "off"}
+
+PT_DL = "download:__YTP__" + "|".join(f"%({k})s" for k in (
+    "progress.status", "progress.downloaded_bytes", "progress.total_bytes", "progress.total_bytes_estimate",
+    "progress.speed", "progress.eta", "progress.fragment_index", "progress.fragment_count",
+    "info.format_id", "info.vcodec", "info.acodec"))
+PT_PP = "postprocess:__YTPP__%(progress.status)s|%(progress.postprocessor)s"
+BASE_ARGS = ["--newline", "--progress", "--progress-delta", "0.3", "--no-playlist", "--no-mtime",
+             "--embed-metadata", "--progress-template", PT_DL, "--progress-template", PT_PP,
+             "--print", "before_dl:__YTD__%(filename)s", "--print", "after_move:__YTF__%(filepath)s"]
+
+PP_LABEL = {"Merger": "merging", "ExtractAudio": "converting", "EmbedThumbnail": "adding cover",
+            "Metadata": "tagging", "EmbedSubtitle": "adding subtitles", "SubtitlesConvertor": "converting subs",
+            "SponsorBlock": "asking SponsorBlock", "ModifyChapters": "cutting segments", "MoveFiles": "finishing",
+            "VideoRemuxer": "remuxing", "VideoConvertor": "converting", "ThumbnailsConvertor": "preparing cover",
+            "SplitChapters": "splitting"}
+
+# leftovers of an unfinished download, relative to the final file's stem
+PARTIAL_RE = re.compile(r"(\.f[\w=-]+)?\.\w+(\.part(-Frag\d+(\.part)?)?|\.ytdl)"
+                        r"|\.f[\w=-]+\.(mp4|webm|m4a|mkv|mov|flv|ts|mp3|ogg|opus|aac|m4v|3gp)"
+                        r"|\.temp\.\w+"
+                        r"|\.(webp|jpg|jpeg|png)"                       # thumbnail waiting to be embedded
+                        r"|\.[\w-]+\.(vtt|srt|ass|ttml|srv[123]|json3)")  # subtitles waiting to be embedded
+
+
+# ─── text & number formatting ────────────────────────────────────────────────
+
+def fmt_size(n, short=False):
+    if n is None:
+        return ""
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            if short:
+                u = unit[0]
+                return f"{n:.0f}{u}" if n >= 100 or unit == "B" else f"{n:.1f}{u}"
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def clock(s):
+    s = int(max(0, s))
+    h, m, x = s // 3600, s % 3600 // 60, s % 60
+    return f"{h}:{m:02d}:{x:02d}" if h else f"{m}:{x:02d}"
+
+
+def human(n):
+    if n is None:
+        return ""
+    for div, suf in ((1e9, "B"), (1e6, "M"), (1e3, "K")):
+        if n >= div:
+            v = n / div
+            return (f"{v:.1f}".rstrip("0").rstrip(".") if v < 10 else f"{v:.0f}") + suf
+    return str(n)
+
+
+def fmt_date(d):
+    if not d or len(d) != 8 or not d.isdigit():
+        return ""
+    try:
+        return time.strftime("%-d %b %Y", time.strptime(d, "%Y%m%d"))
+    except ValueError:
+        return ""
+
+
+def tilde(p):
+    s = str(p)
+    return "~" + s[len(HOME):] if s == HOME or s.startswith(HOME + "/") else s
+
+
+def expand(p):
+    return os.path.abspath(os.path.expanduser(p))
+
+
+def clean(s):
+    return "".join(" " if c in "\n\r\t" else c for c in str(s) if c.isprintable() or c in "\n\r\t").strip()
+
+
+def safe_name(s):
+    s = re.sub(r'[/\\\x00]', "_", clean(s)).strip(" .") or "playlist"
+    return s[:120]
+
+
+def fnum(x):
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if v == v else None
+
+
+# display width (wide CJK / emoji take two cells)
+def cw(c):
+    if unicodedata.combining(c) or c in "​‍️":
+        return 0
+    return 2 if unicodedata.east_asian_width(c) in "WF" else 1
+
+
+def swidth(s):
+    return sum(cw(c) for c in s)
+
+
+def clip(s, w):
+    if w <= 0:
+        return ""
+    if swidth(s) <= w:
+        return s
+    out, used = [], 0
+    for c in s:
+        if used + cw(c) > w - 1:
+            break
+        out.append(c)
+        used += cw(c)
+    return "".join(out) + "…"
+
+
+def clip_left(s, w):
+    if swidth(s) <= w:
+        return s
+    out, used = [], 0
+    for c in reversed(s):
+        if used + cw(c) > w - 1:
+            break
+        out.append(c)
+        used += cw(c)
+    return "…" + "".join(reversed(out))
+
+
+def wrap(text, w):
+    w = max(4, w)
+    out = []
+    for para in str(text).split("\n"):
+        cur = ""
+        for word in para.split(" "):
+            cand = f"{cur} {word}" if cur else word
+            if swidth(cand) <= w:
+                cur = cand
+                continue
+            if cur:
+                out.append(cur)
+            while swidth(word) > w:
+                i = used = 0
+                while i < len(word) and used + cw(word[i]) <= w:
+                    used += cw(word[i])
+                    i += 1
+                out.append(word[:i])
+                word = word[i:]
+            cur = word
+        out.append(cur)
+    return out
+
+
+# ─── formats ─────────────────────────────────────────────────────────────────
+
+def usable(info):
+    out = []
+    for f in (info or {}).get("formats") or []:
+        if not f.get("format_id") or f.get("ext") in ("mhtml", "html"):
+            continue
+        if f.get("vcodec") == "none" and f.get("acodec") == "none":
+            continue
+        if "storyboard" in (f.get("format_note") or "").lower():
+            continue
+        out.append(f)
+    return out
+
+
+def is_audio_only(f):
+    return f.get("vcodec") == "none"
+
+
+def is_video_only(f):
+    return f.get("acodec") == "none" and f.get("vcodec") != "none"
+
+
+def res_of(f):
+    w, h = f.get("width"), f.get("height")
+    if w and h:
+        return min(w, h)
+    return h or 0
+
+
+def res_name(r, fps=None):
+    if not r:
+        return "?"
+    lab = "8K" if r >= 4320 else "4K" if r >= 2160 else f"{r}p"
+    if fps and fps > 30:
+        lab += f"{round(fps)}" if lab.endswith("p") else f" {round(fps)}fps"
+    return lab
+
+
+def codec_short(c):
+    if not c or c == "none":
+        return ""
+    c = c.lower()
+    for pre, name in (("avc", "h264"), ("h264", "h264"), ("hev", "h265"), ("hvc", "h265"), ("h265", "h265"),
+                      ("vp09", "vp9"), ("vp9", "vp9"), ("vp8", "vp8"), ("av01", "av1"), ("mp4a", "aac"),
+                      ("aac", "aac"), ("opus", "opus"), ("vorbis", "vorbis"), ("mp3", "mp3"), ("flac", "flac"),
+                      ("ac-3", "ac3"), ("ec-3", "eac3")):
+        if c.startswith(pre):
+            return name
+    return c.split(".")[0]
+
+
+VRANK = {"av1": 5, "vp9": 4, "h265": 3, "h264": 2, "vp8": 1}
+ARANK = {"flac": 6, "opus": 5, "vorbis": 4, "aac": 3, "mp3": 2}
+
+
+def fsize(f, dur):
+    s = f.get("filesize") or f.get("filesize_approx")
+    if not s and f.get("tbr") and dur:
+        s = f["tbr"] * 125 * dur
+    return s
+
+
+def abr(f):
+    return f.get("abr") or f.get("tbr") or 0
+
+
+def best_audio(fmts, prefer_m4a=False):
+    auds = [f for f in fmts if is_audio_only(f)]
+    auds = [f for f in auds if "drc" not in f["format_id"]] or auds
+    if prefer_m4a:
+        auds = [f for f in auds if f.get("ext") == "m4a"] or auds
+    return max(auds, key=lambda f: (ARANK.get(codec_short(f.get("acodec")), 0), abr(f))) if auds else None
+
+
+def preview(info, s, custom):
+    """Roughly what yt-dlp will pick with these settings: (description, size or None)."""
+    fmts = usable(info)
+    dur = info.get("duration")
+    if not fmts:
+        return None, None
+    if custom:
+        f = next((x for x in fmts if x["format_id"] == custom["id"]), None)
+        if not f:
+            return f"format {custom['id']}", None
+        size = fsize(f, dur)
+        desc = f"format {custom['id']} · {custom['label']}"
+        if custom["video_only"]:
+            a = best_audio(fmts)
+            desc += " + best audio"
+            size = size + (fsize(a, dur) or 0) if size and a else size
+        if s["kind"] == "audio" and s["audio"] != "best":
+            return desc + f" → {s['audio']}", None
+        return desc, size
+    vids = [f for f in fmts if not is_audio_only(f)]
+    if s["kind"] == "audio" or not vids:
+        a = best_audio(fmts) or max(vids, key=lambda f: f.get("tbr") or 0)
+        rate = f" {round(abr(a))}k" if abr(a) else ""
+        desc = f"{codec_short(a.get('acodec')) or a.get('ext')}{rate} audio"
+        if s["kind"] == "audio" and s["audio"] != "best":
+            return desc + f" → {s['audio']}", None
+        return desc, fsize(a, dur)
+    q = s["quality"]
+    cands = vids
+    if q != "best":
+        cands = [f for f in vids if res_of(f) <= q] or [min(vids, key=res_of)]
+    top = max(res_of(f) for f in cands)
+    cands = [f for f in cands if res_of(f) == top]
+    mp4 = s["container"] == "mp4"
+    if mp4:
+        cands = [f for f in cands if f.get("ext") == "mp4"] or cands
+    v = max(cands, key=lambda f: (f.get("fps") or 0, VRANK.get(codec_short(f.get("vcodec")), 0), f.get("tbr") or 0))
+    size = fsize(v, dur)
+    vc = codec_short(v.get("vcodec")) or v.get("ext")
+    if is_video_only(v):
+        a = best_audio(fmts, mp4)
+        ac = codec_short(a.get("acodec")) if a else ""
+        if a and size:
+            size += fsize(a, dur) or 0
+    else:
+        ac = codec_short(v.get("acodec"))
+    desc = f"{res_name(res_of(v), v.get('fps'))} · {vc}" + (f" + {ac}" if ac else "")
+    return desc, size
+
+
+def format_rows(info):
+    fmts = usable(info)
+    dur = info.get("duration")
+    vids = [f for f in fmts if not is_audio_only(f)]
+    auds = [f for f in fmts if is_audio_only(f)]
+    rows = []
+    for f in list(reversed(vids)) + list(reversed(auds)):
+        ao, vo = is_audio_only(f), is_video_only(f)
+        if ao:
+            res = "audio only"
+        elif f.get("width") and f.get("height"):
+            res = f"{f['width']}x{f['height']}"
+        else:
+            res = res_name(res_of(f)) if res_of(f) else "?"
+        fps = f"{round(f['fps'])}" if f.get("fps") and not ao else ""
+        if ao:
+            codecs = codec_short(f.get("acodec")) or "?"
+        elif vo:
+            codecs = (codec_short(f.get("vcodec")) or "?") + " (no audio)"
+        else:
+            codecs = f"{codec_short(f.get('vcodec')) or '?'} + {codec_short(f.get('acodec')) or '?'}"
+        sz = fsize(f, dur)
+        size = ("" if f.get("filesize") else "≈") + fmt_size(sz) if sz else ""
+        tbr = f"{round(f['tbr'])}k" if f.get("tbr") else ""
+        note = clean(f.get("format_note") or "")
+        if (f.get("protocol") or "").startswith("m3u8"):
+            note = (note + " · hls").strip(" ·")
+        rows.append((f, [f["format_id"], f.get("ext") or "", res, fps, codecs, size, tbr, note]))
+    return rows
+
+
+def cover_ok(fmt):
+    return fmt in ("mp3", "m4a") or (HAVE_MUTAGEN and fmt in ("opus", "flac", "best"))
+
+
+# ─── lookups & downloads ─────────────────────────────────────────────────────
+
+def parse_targets(text):
+    """→ (list of things to hand yt-dlp, is_search)"""
+    t = text.strip()
+    if re.match(r"^[a-z0-9]+search(\d+|all)?:", t, re.I):
+        return [t], True
+    toks = t.split()
+
+    def urlish(x):
+        return (re.match(r"^[a-z][a-z0-9+.-]*://\S+$", x, re.I)
+                or re.match(r"^(www\.|m\.|music\.)?[\w-]+(\.[\w-]+)+/\S*$", x)
+                or re.match(r"^(www\.|m\.|music\.)?(youtube\.com|youtu\.be)$", x))
+
+    if toks and all(urlish(x) for x in toks):
+        return [x if "://" in x else "https://" + x for x in toks], False
+    return [f"ytsearch{SEARCH_N}:{t}"], True
+
+
+def tidy_err(msg):
+    return re.sub(r"^\[[^\]]+\] [^:\s]{1,60}: ", "", msg.strip())
+
+
+def err_hint(msg):
+    m = (msg or "").lower()
+    if any(x in m for x in ("sign in", "log in", "login", "confirm your age", "age-restricted", "members-only",
+                            "cookies")):
+        return "try Cookies → your browser in the options"
+    if any(x in m for x in ("http error 403", "nsig", "unable to extract", "signature", "requested format is not")):
+        return "yt-dlp may be out of date: sudo pacman -Syu yt-dlp"
+    if "unsupported url" in m:
+        return "yt-dlp doesn't know this site"
+    if "ffmpeg" in m and "not found" in m:
+        return "install ffmpeg: sudo pacman -S ffmpeg"
+    if "mutagen" in m:
+        return "install python-mutagen, or turn Cover art off"
+    return ""
+
+
+def pp_label(name):
+    if name.startswith("Fixup"):
+        return "fixing up"
+    return PP_LABEL.get(name, name.lower())
+
+
+def detect_browsers():
+    """Browsers whose cookies yt-dlp can read: [(label, --cookies-from-browser value)]"""
+    cfg = Path(os.environ.get("XDG_CONFIG_HOME") or HOME + "/.config")
+    home = Path(HOME)
+    out = []
+
+    def has_ff(root):
+        return any(glob(os.path.join(gescape(str(root)), pat, "cookies.sqlite")) for pat in ("", "*", "Profiles/*"))
+
+    for label, roots in (("firefox", [cfg / "mozilla/firefox", home / ".mozilla/firefox"]),
+                         ("zen", [cfg / "zen", home / ".zen"]),
+                         ("librewolf", [cfg / "librewolf/librewolf", home / ".librewolf"]),
+                         ("floorp", [cfg / "floorp", home / ".floorp"]),
+                         ("waterfox", [home / ".waterfox"])):
+        for r in roots:
+            if r.is_dir() and has_ff(r):
+                out.append((label, "firefox" if label == "firefox" else f"firefox:{r}"))
+                break
+    for label, d in (("chrome", "google-chrome"), ("chromium", "chromium"), ("brave", "BraveSoftware/Brave-Browser"),
+                     ("vivaldi", "vivaldi"), ("edge", "microsoft-edge"), ("opera", "opera")):
+        if (cfg / d).is_dir():
+            out.append((label, label))
+    return out
+
+
+def load_settings():
+    s = dict(DEFAULTS)
+    try:
+        d = json.loads(CONFIG_FILE.read_text())
+    except (OSError, ValueError):
+        return s
+    if not isinstance(d, dict):
+        return s
+    for k, v in d.items():
+        if k in CHOICES:
+            if v in CHOICES[k]:
+                s[k] = v
+        elif k in ("thumb", "pl_folder"):
+            if isinstance(v, bool):
+                s[k] = v
+        elif k in ("video_dir", "audio_dir", "cookies"):
+            if isinstance(v, str) and v.strip():
+                s[k] = v
+    return s
+
+
+def save_settings(s):
+    try:
+        CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        CONFIG_FILE.write_text(json.dumps(s, indent=2) + "\n")
+    except OSError:
+        pass
+
+
+class Fetch(threading.Thread):
+    """Looks links / searches up with `yt-dlp -J` in the background."""
+
+    def __init__(self, text, targets, search, cookies, whole):
+        super().__init__(daemon=True)
+        self.text, self.targets, self.search, self.cookies, self.whole = text, targets, search, cookies, whole
+        self.proc = None
+        self.done = self.cancelled = False
+        self.infos, self.errors = [], []
+        self.t0 = time.time()
+
+    def run(self):
+        cmd = ["yt-dlp", "-J", "--flat-playlist", "-i", "--no-warnings"]
+        if not self.whole:
+            cmd.append("--no-playlist")
+        cmd += self.cookies + ["--"] + self.targets
+        try:
+            self.proc = subprocess.Popen(cmd, stdin=DEVNULL, stdout=PIPE, stderr=PIPE, text=True,
+                                         errors="replace", start_new_session=True)
+            if self.cancelled:
+                self.cancel()
+            out, err = self.proc.communicate()
+        except OSError as e:
+            self.errors = [str(e)]
+            self.done = True
+            return
+        for line in out.splitlines():
+            line = line.strip()
+            if line.startswith("{"):
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(d, dict):
+                    self.infos.append(d)
+        self.errors = [tidy_err(ln[7:]) for ln in err.splitlines() if ln.startswith("ERROR: ")]
+        if not self.infos and not self.errors and self.proc.returncode:
+            tail = err.strip().splitlines()
+            self.errors = [tail[-1] if tail else f"yt-dlp stopped with exit code {self.proc.returncode}"]
+        self.done = True
+
+    def cancel(self):
+        self.cancelled = True
+        p = self.proc
+        if p and p.poll() is None:
+            try:
+                os.killpg(p.pid, signal.SIGTERM)
+            except OSError:
+                pass
+
+
+class Item:
+    """One video (or nested playlist) in the results pane."""
+
+    def __init__(self, d, playlist=None, index=0, total=0):
+        self.url = d.get("webpage_url") or d.get("url") or d.get("original_url") or d.get("id") or ""
+        self.title = clean(d.get("title") or d.get("id") or self.url)
+        self.channel = clean(d.get("channel") or d.get("uploader") or d.get("creator") or "")
+        self.duration = d.get("duration")
+        self.views = d.get("view_count")
+        self.upload_date = d.get("upload_date")
+        self.live = d.get("live_status") == "is_live" or bool(d.get("is_live"))
+        self.nested = (d.get("_type") == "playlist" or "Tab" in (d.get("ie_key") or "")
+                       or "/playlist?" in self.url)
+        self.info = d if d.get("formats") else None
+        self.playlist, self.index, self.total = playlist, index, total
+        self.picked = False
+
+
+class Job:
+    """One yt-dlp download running in its own process."""
+
+    def __init__(self, url, title, args, label, outdir, duration=None, kind="video"):
+        self.url, self.title, self.args, self.label = url, title, args, label
+        self.outdir, self.duration, self.kind = outdir, duration, kind
+        self.status = "queued"            # queued running paused done error cancelled
+        self.log = deque(maxlen=400)
+        self.path = self.err = self.warn = self.size = None
+        self.proc = None
+        self.stop_as = None
+        self.files = set()
+        self.counted = False
+        self.t0 = self.t1 = None
+        self.reset()
+
+    def reset(self):
+        self.pct = self.speed = self.eta = self.got = self.total = None
+        self.parts = {}                 # format id → [bytes got, bytes total]
+        self.part_kind = ""
+        self.pp = None
+
+    def key(self):
+        return (self.url, tuple(self.args))
+
+    def to_dict(self):
+        return {"url": self.url, "title": self.title, "args": self.args, "label": self.label,
+                "outdir": self.outdir, "duration": self.duration, "kind": self.kind}
+
+    def start(self):
+        self.status, self.err, self.warn, self.stop_as, self.path = "running", None, None, None, None
+        self.reset()
+        self.counted = False
+        self.t0, self.t1 = time.time(), None
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        cmd = ["yt-dlp", *self.args, "--", self.url]
+        self.log.append("$ " + shlex.join(cmd))
+        try:
+            proc = subprocess.Popen(cmd, stdin=DEVNULL, stdout=PIPE, stderr=STDOUT, text=True,
+                                    errors="replace", bufsize=1, start_new_session=True)
+        except OSError as e:
+            self.err, self.status = str(e), "error"
+            return
+        self.proc = proc
+        if self.stop_as:
+            self._signal(proc)
+        for line in proc.stdout:
+            self.feed(line.rstrip("\r\n"))
+        rc = proc.wait()
+        self.t1 = time.time()
+        self.log.append(f"[exit code {rc}]")
+        if self.stop_as:
+            if self.stop_as == "cancelled":
+                self.cleanup()
+            self.status = self.stop_as
+        elif rc == 0:
+            if self.path:
+                try:
+                    self.size = os.path.getsize(self.path)
+                except OSError:
+                    pass
+            self.pct = 1.0
+            self.status = "done"
+        else:
+            self.err = self.err or f"yt-dlp stopped with exit code {rc}"
+            self.status = "error"
+        self.proc = None
+
+    def feed(self, line):
+        if line.startswith("__YTP__"):
+            f = line[7:].split("|")
+            if len(f) != 11:
+                return
+            st, got, tot, est, spd, eta, fi, fc, fid, vc, ac = f
+            self.pp = None
+            self.part_kind = ("audio" if vc == "none" else "video" if ac == "none" else "")
+            got, total, fi, fc = fnum(got), fnum(tot) or fnum(est), fnum(fi), fnum(fc)
+            if st == "finished":
+                total = total or got
+                got, self.speed, self.eta = total, None, None
+            else:
+                self.speed, self.eta = fnum(spd), fnum(eta)
+            self.parts[fid] = [got or 0, total]
+            # overall progress across the video + audio parts seen so far
+            if all(t for _, t in self.parts.values()):
+                self.pct = sum(g for g, _ in self.parts.values()) / sum(t for _, t in self.parts.values())
+            elif fi and fc and len(self.parts) == 1:
+                self.pct = fi / fc
+            else:
+                self.pct = None
+            self.got = sum(g for g, _ in self.parts.values())
+            self.total = total
+        elif line.startswith("__YTPP__"):
+            st, _, name = line[8:].partition("|")
+            if st == "started":
+                self.pp = pp_label(name)
+        elif line.startswith("__YTF__"):
+            self.path = line[7:]
+        elif line.startswith("__YTD__"):
+            self.files.add(line[7:])
+        else:
+            self.log.append(line)
+            if line.startswith("ERROR: "):
+                self.err = tidy_err(line[7:])
+            elif line.startswith("WARNING: "):
+                self.warn = line[9:]
+
+    def stop(self, how):
+        """how: 'paused' (keep partial files to resume) or 'cancelled' (delete them)"""
+        if self.status == "running":
+            self.stop_as = how
+            if self.proc:
+                self._signal(self.proc)
+        elif self.status in ("queued", "paused", "error"):
+            if how == "cancelled":
+                self.cleanup()
+            self.status = how
+
+    @staticmethod
+    def _signal(p):
+        try:
+            os.killpg(p.pid, signal.SIGINT)
+        except OSError:
+            return
+
+        def later():
+            if p.poll() is None:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+
+        t = threading.Timer(6, later)
+        t.daemon = True
+        t.start()
+
+    def cleanup(self):
+        for fn in list(self.files):
+            stem = os.path.splitext(fn)[0]
+            for p in glob(gescape(stem) + ".*"):
+                if PARTIAL_RE.fullmatch(p[len(stem):]):
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+
+
+# ─── line editor ─────────────────────────────────────────────────────────────
+
+class LineEdit:
+    def __init__(self, text=""):
+        self.buf, self.pos, self.off = text, len(text), 0
+
+    def set(self, text):
+        self.buf, self.pos, self.off = text, len(text), 0
+
+    def insert(self, s):
+        self.buf = self.buf[:self.pos] + s + self.buf[self.pos:]
+        self.pos += len(s)
+
+    def key(self, k):
+        b, p = self.buf, self.pos
+        if k == "backspace":
+            if p:
+                self.buf, self.pos = b[:p - 1] + b[p:], p - 1
+        elif k == "delete":
+            self.buf = b[:p] + b[p + 1:]
+        elif k in ("left", "ctrl-b"):
+            self.pos = max(0, p - 1)
+        elif k in ("right", "ctrl-f"):
+            self.pos = min(len(b), p + 1)
+        elif k in ("home", "ctrl-a"):
+            self.pos = 0
+        elif k in ("end", "ctrl-e"):
+            self.pos = len(b)
+        elif k == "ctrl-u":
+            self.set("")
+        elif k == "ctrl-k":
+            self.buf = b[:p]
+        elif k == "ctrl-w":
+            i = p
+            while i and b[i - 1] == " ":
+                i -= 1
+            while i and b[i - 1] != " ":
+                i -= 1
+            self.buf, self.pos = b[:i] + b[p:], i
+        else:
+            ch = " " if k == "space" else k
+            if isinstance(ch, str) and len(ch) == 1 and ch.isprintable():
+                self.insert(ch)
+            else:
+                return False
+        return True
+
+    def view(self, w):
+        """→ (visible text, cursor column) for a field w cells wide"""
+        w = max(2, w)
+        if self.pos < self.off:
+            self.off = self.pos
+        while self.off < self.pos and swidth(self.buf[self.off:self.pos]) > w - 1:
+            self.off += 1
+        while self.off > 0 and swidth(self.buf[self.off - 1:]) < w:
+            self.off -= 1
+        return clip(self.buf[self.off:], w), swidth(self.buf[self.off:self.pos])
+
+
+# ─── the app ─────────────────────────────────────────────────────────────────
+
+KEYMAP = {
+    curses.KEY_UP: "up", curses.KEY_DOWN: "down", curses.KEY_LEFT: "left", curses.KEY_RIGHT: "right",
+    curses.KEY_ENTER: "enter", curses.KEY_BACKSPACE: "backspace", curses.KEY_DC: "delete",
+    curses.KEY_HOME: "home", curses.KEY_END: "end", curses.KEY_PPAGE: "pgup", curses.KEY_NPAGE: "pgdn",
+    curses.KEY_BTAB: "btab", curses.KEY_RESIZE: "resize",
+}
+CTRL = {"\n": "enter", "\r": "enter", "\x1b": "esc", "\t": "tab", "\x7f": "backspace", "\b": "backspace",
+        "\x03": "ctrl-c", "\x15": "ctrl-u", "\x16": "ctrl-v", "\x17": "ctrl-w", "\x01": "ctrl-a",
+        "\x05": "ctrl-e", "\x0b": "ctrl-k", "\x02": "ctrl-b", "\x06": "ctrl-f", "\x0c": "ctrl-l", " ": "space"}
+
+
+def norm(k):
+    if isinstance(k, int):
+        return KEYMAP.get(k)
+    return CTRL.get(k, k)
+
+
+def run_detached(cmd, stdin_text=None):
+    try:
+        p = subprocess.Popen(cmd, stdin=PIPE if stdin_text is not None else DEVNULL, stdout=DEVNULL,
+                             stderr=DEVNULL, start_new_session=True, text=True)
+        if stdin_text is not None:
+            p.stdin.write(stdin_text)
+            p.stdin.close()
+        return True
+    except OSError:
+        return False
+
+
+class App:
+    def __init__(self, scr, initial):
+        self.scr = scr
+        self.s = load_settings()
+        self.browsers = detect_browsers()
+        if self.s["cookies"] != "off" and self.s["cookies"] not in dict(self.browsers):
+            self.s["cookies"] = "off"
+        self.inp = LineEdit()
+        self.edit = None
+        self.focus = "input"
+        self.fetch = None
+        self.res = None
+        self.res_err = None
+        self.back = []                   # earlier results, for ⌫ after opening a playlist inside a list
+        self.rcur = self.rtop = 0
+        self.orow = self.otop = 0
+        self.jobs = []
+        self.jcur = self.jtop = 0
+        self.page = 10
+        self.custom = None
+        self.overlay = None
+        self.modal = None
+        self.flash_msg = None
+        self.cursor_at = None
+        self.quit = False
+        self.batch = {"t0": None, "done": 0, "fail": 0, "last": ""}
+        self.version = ""
+        self.init_colors()
+        threading.Thread(target=self._get_version, daemon=True).start()
+        self.restore_queue()
+        if self.jobs and not initial:
+            self.focus = "downloads"
+        if initial:
+            self.inp.set(initial)
+            self.lookup()
+
+    # ── setup / helpers ──
+    def _get_version(self):
+        try:
+            self.version = subprocess.run(["yt-dlp", "--version"], capture_output=True, text=True,
+                                          timeout=10).stdout.strip()
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    def init_colors(self):
+        self.c = dict.fromkeys(("accent", "cyan", "green", "yellow", "red", "blue", "grey"), 0)
+        if curses.has_colors():
+            curses.start_color()
+            try:
+                curses.use_default_colors()
+                bg = -1
+            except curses.error:
+                bg = curses.COLOR_BLACK
+            grey = 8 if curses.COLORS >= 16 else curses.COLOR_WHITE
+            cols = {"accent": curses.COLOR_MAGENTA, "cyan": curses.COLOR_CYAN, "green": curses.COLOR_GREEN,
+                    "yellow": curses.COLOR_YELLOW, "red": curses.COLOR_RED, "blue": curses.COLOR_BLUE, "grey": grey}
+            for i, (k, col) in enumerate(cols.items(), 1):
+                curses.init_pair(i, col, bg)
+                self.c[k] = curses.color_pair(i)
+            if curses.COLORS < 16:
+                self.c["grey"] |= curses.A_DIM
+        else:
+            self.c["grey"] = curses.A_DIM
+        self.B = curses.A_BOLD
+
+    def put(self, y, x, text, attr=0, w=None):
+        H, W = self.scr.getmaxyx()
+        if y < 0 or y >= H or x < 0 or x >= W:
+            return x
+        maxw = W - x if w is None else min(w, W - x)
+        text = clip(text, maxw)
+        try:
+            self.scr.addstr(y, x, text, attr)
+        except curses.error:
+            pass
+        return x + swidth(text)
+
+    def flash(self, text, kind="info", secs=4):
+        self.flash_msg = (text, kind, time.time() + secs)
+
+    def ask(self, title, lines, yes, no=None, yes_label="yes", no_label="no"):
+        self.modal = {"title": title, "lines": lines,
+                      "keys": {"y": yes, "n": no, "esc": no, "q": no},
+                      "hints": [("y", yes_label), ("n", no_label)]}
+
+    def bar(self, y, x, w, p, attr):
+        halves = int(max(0.0, min(1.0, p)) * w * 2)
+        full, tip = halves // 2, halves % 2
+        self.put(y, x, "━" * full, attr)
+        if tip:
+            self.put(y, x + full, "╸", attr)
+        self.put(y, x + full + tip, "━" * (w - full - tip), self.c["grey"])
+
+    def busy_bar(self, y, x, w, attr):
+        self.put(y, x, "━" * w, self.c["grey"])
+        seg = 4
+        pos = int(time.time() * 12) % (w + seg) - seg
+        a, b = max(0, pos), min(w, pos + seg)
+        if b > a:
+            self.put(y, x + a, "━" * (b - a), attr)
+
+    def spin(self):
+        return SPINNER[int(time.time() * 10) % len(SPINNER)]
+
+    def open_external(self, target, what=None):
+        if run_detached(["xdg-open", str(target)]):
+            self.flash(f"Opening {what or clean(Path(str(target)).name) or target}…")
+        else:
+            self.flash("Couldn't open it (is xdg-open installed?)", "err")
+
+    def clipboard(self):
+        for cmd in (["wl-paste", "-n", "-t", "text"], ["xclip", "-o", "-selection", "clipboard"], ["xsel", "-ob"]):
+            if not shutil.which(cmd[0]):
+                continue
+            try:
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=2, errors="replace")
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if r.returncode == 0:
+                return r.stdout
+        return None
+
+    def copy(self, text, what="link"):
+        for cmd in (["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "-ib"]):
+            if shutil.which(cmd[0]) and run_detached(cmd, text):
+                self.flash(f"Copied the {what}")
+                return
+        self.flash("Couldn't copy (needs wl-copy)", "err")
+
+    def notify(self, title, body):
+        if shutil.which("notify-send"):
+            run_detached(["notify-send", "-a", "ytdl-tui", "-i", "folder-download", title, body])
+
+    def cookie_args(self):
+        arg = dict(self.browsers).get(self.s["cookies"])
+        return ["--cookies-from-browser", arg] if arg else []
+
+    # ── looking things up ──
+    def lookup(self, whole=False, text=None, push=False):
+        text = (self.inp.buf if text is None else text).strip()
+        if not text:
+            self.flash("Paste a link or type something to search for", "warn")
+            return
+        targets, search = parse_targets(text)
+        if self.fetch:
+            self.fetch.cancel()
+        self.fetch = Fetch(text, targets, search, self.cookie_args(), whole)
+        self.fetch.push = push
+        self.fetch.start()
+        self.res_err = None
+        if self.focus == "input":
+            self.focus = "results"
+
+    def finish_fetch(self, f):
+        if not f.infos:
+            msg = f.errors[0] if f.errors else ("No results" if f.search else "Nothing found at that link")
+            self.res, self.res_err = None, msg
+            if self.focus == "results":
+                self.focus = "input"
+            return
+        items, kind = [], "list"
+        first = f.infos[0]
+        if len(f.infos) == 1 and first.get("_type", "video") == "video" and not f.search:
+            it = Item(first)
+            it.picked = True
+            items, kind = [it], "single"
+        else:
+            for d in f.infos:
+                if d.get("_type") == "playlist":
+                    ents = [e for e in d.get("entries") or [] if isinstance(e, dict)]
+                    pl = None if f.search else clean(d.get("title") or d.get("id") or "playlist")
+                    for i, e in enumerate(ents, 1):
+                        it = Item(e, pl, i, len(ents))
+                        it.picked = not f.search and not it.nested
+                        items.append(it)
+                else:
+                    it = Item(d)
+                    it.picked = True
+                    items.append(it)
+            if not items:
+                self.res, self.res_err = None, "That playlist is empty"
+                return
+        if f.search:
+            head = f"SEARCH  “{f.text}”"
+        elif kind == "single":
+            head = "VIDEO" if any(not is_audio_only(x) for x in usable(first)) or not usable(first) else "AUDIO"
+        elif len(f.infos) == 1:
+            head = "PLAYLIST  " + clean(first.get("title") or "")
+            ch = clean(first.get("channel") or first.get("uploader") or "")
+            if ch and ch not in head:
+                head += f" · {ch}"
+        else:
+            head = f"{len(f.infos)} LINKS"
+        in_pl = kind == "single" and not f.whole and any(re.search(r"[?&]list=", t) for t in f.targets)
+        if kind == "single" and f.whole:
+            self.flash("Couldn't load that playlist (private or gone?), so here's just the video", "warn", 8)
+        if getattr(f, "push", False) and self.res:
+            self.back.append((self.res, self.rcur, self.rtop))
+        elif not getattr(f, "push", False):
+            self.back = []
+        self.res = {"kind": kind, "items": items, "head": head, "search": f.search, "in_playlist": in_pl,
+                    "text": f.text}
+        self.rcur = self.rtop = 0
+        self.custom = None
+        self.focus = "results" if self.focus in ("input", "results") else self.focus
+        if f.errors:
+            n = len(f.errors)
+            self.flash(f"{n} link{'s' if n > 1 else ''} couldn't be looked up: {f.errors[0]}", "warn", 8)
+
+    def active_custom(self):
+        c, r = self.custom, self.res
+        if c and r and r["kind"] == "single" and r["items"][0].url == c["url"]:
+            return c
+        return None
+
+    def custom_for(self, it, video):
+        c = self.active_custom()
+        if c and c["url"] == it.url and c["audio"] == (not video):
+            return c
+        return None
+
+    # ── queueing downloads ──
+    def chosen(self):
+        if not self.res:
+            return []
+        items = self.res["items"]
+        return [i for i in items if i.picked] or [items[min(self.rcur, len(items) - 1)]]
+
+    def make_job(self, it):
+        s = self.s
+        video = s["kind"] == "video"
+        fm = usable(it.info) if it.info else []
+        if video and fm and all(is_audio_only(f) for f in fm):
+            video = False  # nothing to watch here, only sound
+        cu = self.custom_for(it, video)
+        base = expand(s["video_dir" if video else "audio_dir"])
+        outdir, name = base, "%(title).180B.%(ext)s"
+        if it.playlist and s["pl_folder"]:
+            outdir = os.path.join(base, safe_name(it.playlist))
+            name = f"{it.index:0{max(2, len(str(it.total)))}d} - " + name
+        args = list(BASE_ARGS) + ["-o", os.path.join(outdir.replace("%", "%%"), name)]
+        if video:
+            c = s["container"]
+            if cu:
+                fid = cu["id"]
+                args += ["-f", f"{fid}+ba/{fid}" if cu["video_only"] else fid]
+                label = f"#{fid}"
+            else:
+                q = s["quality"]
+                sort = ["res" if q == "best" else f"res:{q}"] + (["ext:mp4:m4a"] if c == "mp4" else [])
+                args += ["-f", "bv*+ba/b", "-S", ",".join(sort)]
+                label = "best" if q == "best" else res_name(q)
+            label += " " + c
+            args += ["--merge-output-format", c, "--remux-video", c, "--embed-chapters"]
+            if s["subs"] != "off":
+                args += ["--write-subs", "--embed-subs", "--compat-options", "no-keep-subs",
+                         "--sub-langs", "all,-live_chat" if s["subs"] == "all" else "en.*,-live_chat"]
+                if s["subs"] == "en+auto":
+                    args.append("--write-auto-subs")
+            if s["thumb"]:
+                args.append("--embed-thumbnail")
+        else:
+            a = s["audio"]
+            args += ["-f", cu["id"] if cu else "ba/b", "-x", "--audio-format", a, "--audio-quality", "0"]
+            if s["thumb"] and cover_ok(a):
+                args.append("--embed-thumbnail")
+            label = ("audio" if a == "best" else a) + (f" #{cu['id']}" if cu else "")
+        if s["sponsor"] == "mark":
+            args += ["--sponsorblock-mark", "all"]
+        elif s["sponsor"] == "cut":
+            args += ["--sponsorblock-remove", SB_CUT]
+        args += self.cookie_args()
+        return Job(it.url, it.title, args, label, outdir, it.duration, "video" if video else "audio")
+
+    def download(self):
+        if self.fetch:
+            self.flash("Still looking that up…", "warn")
+            return
+        items = self.chosen()
+        if not items:
+            self.flash("Look something up first: paste a link (ctrl-v) or type a search", "warn")
+            return
+        added = dup = 0
+        outdir = None
+        nested = [it for it in items if it.nested]
+        items = [it for it in items if not it.nested]
+        if nested and not items:
+            self.flash("That's a playlist: press enter to open it, then pick what to download", "warn", 6)
+            return
+        for it in items:
+            j = self.make_job(it)
+            if any(x.key() == j.key() and x.status in ("queued", "running", "paused") for x in self.jobs):
+                dup += 1
+                continue
+            self.jobs.append(j)
+            outdir = outdir or j.outdir
+            added += 1
+        if added:
+            what = "1 download" if added == 1 else f"{added} downloads"
+            self.flash(f"Added {what} → {tilde(outdir)}" + (f"  ({dup} already queued)" if dup else "")
+                       + (f"  (skipped {len(nested)} playlists: open them with enter)" if nested else ""))
+        else:
+            self.flash("Already in the downloads list", "warn")
+
+    def download_count(self):
+        if not self.res:
+            return 0
+        return sum(i.picked for i in self.res["items"]) or 1
+
+    # ── options ──
+    def opt_rows(self):
+        s = self.s
+        video = s["kind"] == "video"
+        cu = self.active_custom()
+        rows = [("kind", "Get", "video" if video else "audio only")]
+        if video:
+            if cu and not cu["audio"]:
+                q = f"format {cu['id']} · {cu['label']}"
+            else:
+                q = "best available" if s["quality"] == "best" else f"up to {res_name(s['quality'])}"
+            rows += [("quality", "Quality", q), ("container", "Container", s["container"]),
+                     ("subs", "Subtitles", SUBS_NAME[s["subs"]])]
+            thumb = "embed" if s["thumb"] else "off"
+        else:
+            if cu and cu["audio"]:
+                fmt = f"format {cu['id']}" + (f" → {s['audio']}" if s["audio"] != "best" else "")
+            else:
+                fmt = AUDIO_NAME[s["audio"]]
+            rows.append(("audio", "Format", fmt))
+            if not s["thumb"]:
+                thumb = "off"
+            elif cover_ok(s["audio"]):
+                thumb = "embed"
+            else:
+                thumb = "n/a for wav" if s["audio"] == "wav" else "needs python-mutagen"
+        rows.append(("sponsor", "SponsorBlock", SPONSOR_NAME[s["sponsor"]]))
+        rows.append(("thumb", "Thumbnail" if video else "Cover art", thumb))
+        rows.append(("dir", "Save to", tilde(expand(s["video_dir" if video else "audio_dir"]))))
+        rows.append(("pl_folder", "Playlists", "own folder" if s["pl_folder"] else "same folder"))
+        rows.append(("parallel", "At once", f"{s['parallel']} download{'s' if s['parallel'] > 1 else ''}"))
+        ck = s["cookies"] if s["cookies"] != "off" else ("none" if self.browsers else "none (no browser found)")
+        rows.append(("cookies", "Cookies", ck if s["cookies"] == "off" else f"from {ck}"))
+        rows.append(("go", "", ""))
+        return rows
+
+    def change(self, key, d):
+        s = self.s
+        if key == "kind":
+            s["kind"] = "audio" if s["kind"] == "video" else "video"
+        elif key == "quality" and self.active_custom():
+            self.custom = None
+            self.flash("Back to automatic quality")
+        elif key == "audio" and self.active_custom() and self.active_custom()["audio"] and s["audio"] == "best":
+            self.custom = None
+            self.flash("Back to automatic format")
+        elif key in CHOICES or key == "cookies":
+            vals = ["off"] + [b for b, _ in self.browsers] if key == "cookies" else CHOICES[key]
+            if key == "cookies" and len(vals) == 1:
+                self.flash("No browser with cookies found (looked for Firefox, Zen, Chrome, Brave…)", "warn")
+                return
+            i = vals.index(s[key]) if s[key] in vals else 0
+            i = max(0, min(len(vals) - 1, i + d)) if key == "parallel" else (i + d) % len(vals)
+            s[key] = vals[i]
+            if key == "cookies" and s[key] != "off":
+                self.flash(f"Signing in with {s[key]}'s cookies (for age-restricted / members-only videos)")
+        elif key in ("thumb", "pl_folder"):
+            s[key] = not s[key]
+        else:
+            return
+        save_settings(s)
+
+    def begin_edit(self):
+        k = "video_dir" if self.s["kind"] == "video" else "audio_dir"
+        self.edit = LineEdit(tilde(expand(self.s[k])))
+
+    def commit_edit(self):
+        k = "video_dir" if self.s["kind"] == "video" else "audio_dir"
+        t = self.edit.buf.strip()
+        self.edit = None
+        if not t:
+            self.s[k] = DEFAULTS[k]
+            self.flash(f"Back to {DEFAULTS[k]}")
+        else:
+            p = expand(t)
+            if os.path.exists(p) and not os.path.isdir(p):
+                self.flash("That's a file, not a folder", "err")
+                return
+            self.s[k] = tilde(p)
+            if not os.path.isdir(p):
+                self.flash("That folder will be created on the first download")
+        save_settings(self.s)
+
+    def complete_dir(self):
+        e = self.edit
+        t = os.path.expanduser(e.buf[:e.pos])
+        base, part = os.path.split(t)
+        try:
+            names = sorted(n for n in os.listdir(base or ".") if n.startswith(part)
+                           and (part.startswith(".") or not n.startswith("."))
+                           and os.path.isdir(os.path.join(base or ".", n)))
+        except OSError:
+            return
+        if not names:
+            return
+        common = os.path.commonprefix(names)
+        e.insert(common[len(part):] + ("/" if len(names) == 1 else ""))
+
+    # ── downloads list ──
+    def job_stats(self):
+        st = [j.status for j in self.jobs]
+        parts = []
+        for status, word in (("running", "running"), ("queued", "waiting"), ("paused", "paused"),
+                             ("error", "failed")):
+            n = st.count(status)
+            if n:
+                parts.append(f"{n} {word}")
+        if "running" not in st and "queued" not in st and st.count("done"):
+            parts.append(f"{st.count('done')} done")
+        speed = sum(j.speed or 0 for j in self.jobs if j.status == "running" and not j.pp)
+        if speed:
+            parts.append(f"↓ {fmt_size(speed)}/s")
+        return " · ".join(parts)
+
+    def restore_queue(self):
+        try:
+            data = json.loads(QUEUE_FILE.read_text())
+        except (OSError, ValueError):
+            return
+        n = 0
+        for d in data if isinstance(data, list) else []:
+            try:
+                j = Job(d["url"], d["title"], list(d["args"]), d["label"], d["outdir"], d.get("duration"),
+                        d.get("kind", "video"))
+            except (KeyError, TypeError):
+                continue
+            j.status = "paused"
+            self.jobs.append(j)
+            n += 1
+        if n:
+            self.flash(f"{n} unfinished download{'s' if n > 1 else ''} from last time, paused. "
+                       "Press R to resume.", "info", 10)
+
+    def save_queue(self):
+        keep = [j.to_dict() for j in self.jobs if j.status in ("queued", "running", "paused")]
+        try:
+            if keep:
+                QUEUE_FILE.parent.mkdir(parents=True, exist_ok=True)
+                QUEUE_FILE.write_text(json.dumps(keep, indent=1) + "\n")
+            elif QUEUE_FILE.exists():
+                QUEUE_FILE.unlink()
+        except OSError:
+            pass
+
+    def shutdown(self):
+        if self.fetch:
+            self.fetch.cancel()
+        running = [j for j in self.jobs if j.status == "running"]
+        for j in running:
+            j.stop("paused")
+        deadline = time.time() + 8
+        while any(j.status == "running" for j in running) and time.time() < deadline:
+            time.sleep(0.1)
+        self.save_queue()
+
+    def request_quit(self):
+        busy = [j for j in self.jobs if j.status in ("running", "queued")]
+        if not busy:
+            self.quit = True
+            return
+        n = len(busy)
+        self.ask("Quit?", [f"{n} download{'s are' if n > 1 else ' is'} still going.",
+                           "They'll be paused, and waiting here the next",
+                           "time you open ytdl-tui (press R to resume)."],
+                 self._quit, yes_label="quit", no_label="stay")
+
+    def _quit(self):
+        self.quit = True
+
+    # ── main loop ──
+    def loop(self):
+        curses.raw()
+        self.scr.keypad(True)
+        self.scr.timeout(100)
+        while not self.quit:
+            self.tick()
+            self.draw()
+            try:
+                k = self.scr.get_wch()
+            except curses.error:
+                continue
+            except KeyboardInterrupt:
+                k = "\x03"
+            self.on_key(norm(k))
+
+    def tick(self):
+        if self.flash_msg and time.time() > self.flash_msg[2]:
+            self.flash_msg = None
+        f = self.fetch
+        if f and f.done:
+            self.fetch = None
+            if not f.cancelled:
+                self.finish_fetch(f)
+        running = sum(j.status == "running" for j in self.jobs)
+        for j in self.jobs:
+            if running >= self.s["parallel"]:
+                break
+            if j.status == "queued":
+                j.start()
+                running += 1
+                self.batch["t0"] = self.batch["t0"] or time.time()
+        b = self.batch
+        for j in self.jobs:
+            if j.status in ("done", "error") and not j.counted:
+                j.counted = True
+                b["done" if j.status == "done" else "fail"] += 1
+                b["last"] = j.title
+        if b["t0"] and not any(j.status in ("running", "queued") for j in self.jobs):
+            if time.time() - b["t0"] > 10 and (b["done"] or b["fail"]):
+                if b["done"] == 1 and not b["fail"]:
+                    self.notify("Download finished", b["last"])
+                elif b["done"]:
+                    self.notify(f"{b['done']} downloads finished", f"{b['fail']} failed" if b["fail"] else "")
+                else:
+                    self.notify("Download failed" if b["fail"] == 1 else f"{b['fail']} downloads failed",
+                                b["last"])
+            self.batch = {"t0": None, "done": 0, "fail": 0, "last": ""}
+
+    # ── keys ──
+    def on_key(self, k):
+        if k is None or k == "resize":
+            return
+        if self.modal:
+            fn = self.modal["keys"].get(k, False)
+            if fn is not False:
+                self.modal = None
+                if fn:
+                    fn()
+            return
+        if self.overlay:
+            return self.key_overlay(k)
+        if self.edit:
+            return self.key_edit(k)
+        if k == "ctrl-c":
+            return self.request_quit()
+        if k == "ctrl-v":
+            return self.paste()
+        if k == "ctrl-l":
+            self.scr.clear()
+            return
+        if k == "esc" and self.fetch:
+            self.fetch.cancel()
+            self.fetch = None
+            self.flash("Stopped looking that up")
+            return
+        if self.focus == "input":
+            return self.key_input(k)
+        if k == "q":
+            return self.request_quit()
+        if k in ("/", "i"):
+            self.focus = "input"
+        elif k in ("tab", "btab"):
+            self.cycle(1 if k == "tab" else -1)
+        elif k == "d":
+            self.download()
+        elif k == "f" and self.focus != "downloads":
+            self.open_formats()
+        elif self.focus == "results":
+            self.key_results(k)
+        elif self.focus == "options":
+            self.key_options(k)
+        elif self.focus == "downloads":
+            self.key_downloads(k)
+
+    def cycle(self, d):
+        order = ["input"] + (["results"] if self.res else []) + ["options"] + (["downloads"] if self.jobs else [])
+        i = order.index(self.focus) if self.focus in order else 0
+        self.focus = order[(i + d) % len(order)]
+
+    def paste(self):
+        t = self.clipboard()
+        if t is None:
+            self.flash("Couldn't read the clipboard (needs wl-paste)", "err")
+            return
+        t = " ".join(t.split())
+        if not t:
+            self.flash("The clipboard is empty", "warn")
+            return
+        if self.focus == "input":
+            self.inp.insert(t)
+        else:
+            self.inp.set(t)
+            self.focus = "input"
+            self.lookup()
+
+    def key_input(self, k):
+        if k == "enter":
+            self.lookup()
+        elif k == "esc":
+            self.focus = "results" if self.res else ("downloads" if self.jobs else "options")
+        elif k in ("tab", "btab"):
+            self.cycle(1 if k == "tab" else -1)
+        elif k == "down" and self.res:
+            self.focus = "results"
+        else:
+            self.inp.key(k)
+
+    def move(self, cur, n, k):
+        step = {"up": -1, "k": -1, "down": 1, "j": 1, "pgup": -self.page, "pgdn": self.page,
+                "home": -n, "g": -n, "end": n, "G": n}.get(k)
+        if step is None:
+            return None
+        return max(0, min(n - 1, cur + step))
+
+    def key_results(self, k):
+        r = self.res
+        if not r:
+            return
+        items = r["items"]
+        n = len(items)
+        mv = self.move(self.rcur, n, k)
+        if mv is not None:
+            self.rcur = mv
+            return
+        it = items[self.rcur]
+        if k == "space":
+            it.picked = not it.picked
+            self.rcur = min(n - 1, self.rcur + 1)
+        elif k == "a":
+            val = not all(i.picked for i in items)
+            for i in items:
+                i.picked = val
+        elif k == "enter" and it.nested:
+            self.lookup(whole=True, text=it.url, push=True)
+        elif k == "enter":
+            self.download()
+        elif k in ("backspace", "left") and self.back:
+            self.res, self.rcur, self.rtop = self.back.pop()
+            self.custom = None
+        elif k == "L" and r["in_playlist"]:
+            self.lookup(whole=True, text=r["text"])
+        elif k == "y":
+            self.copy(it.url)
+        elif k == "b":
+            self.open_external(it.url, "in the browser")
+
+    def key_options(self, k):
+        rows = self.opt_rows()
+        self.orow = min(self.orow, len(rows) - 1)
+        key = rows[self.orow][0]
+        if k in ("up", "k"):
+            self.orow = max(0, self.orow - 1)
+        elif k in ("down", "j"):
+            self.orow = min(len(rows) - 1, self.orow + 1)
+        elif k in ("home", "g"):
+            self.orow = 0
+        elif k in ("end", "G"):
+            self.orow = len(rows) - 1
+        elif k == "left":
+            self.change(key, -1)
+        elif k == "right":
+            self.change(key, 1)
+        elif k in ("enter", "space"):
+            if key == "go":
+                self.download()
+            elif key == "dir":
+                self.begin_edit()
+            else:
+                self.change(key, 1)
+
+    def key_downloads(self, k):
+        if not self.jobs:
+            return
+        n = len(self.jobs)
+        self.jcur = min(self.jcur, n - 1)
+        mv = self.move(self.jcur, n, k)
+        if mv is not None:
+            self.jcur = mv
+            return
+        j = self.jobs[self.jcur]
+        if k == "space":
+            if j.status == "running":
+                j.stop("paused")
+            elif j.status == "queued":
+                j.status = "paused"
+            elif j.status in ("paused", "error", "cancelled"):
+                j.status = "queued"
+        elif k == "r":
+            if j.status in ("paused", "error", "cancelled"):
+                j.status = "queued"
+            elif j.status == "done":
+                self.flash("That one's already downloaded")
+        elif k == "R":
+            m = 0
+            for x in self.jobs:
+                if x.status in ("paused", "error"):
+                    x.status = "queued"
+                    m += 1
+            self.flash(f"Resuming {m}" if m else "Nothing paused or failed")
+        elif k in ("x", "delete"):
+            if j.status in ("running", "queued", "paused"):
+                j.stop("cancelled")
+                self.flash("Cancelled; partial files removed. x again takes it off the list.")
+            else:
+                del self.jobs[self.jcur]
+                self.jcur = max(0, min(self.jcur, len(self.jobs) - 1))
+                if not self.jobs:
+                    self.focus = "results" if self.res else "input"
+        elif k == "c":
+            before = len(self.jobs)
+            self.jobs = [x for x in self.jobs if x.status not in ("done", "cancelled", "error")]
+            self.jcur = max(0, min(self.jcur, len(self.jobs) - 1))
+            self.flash(f"Cleared {before - len(self.jobs)} from the list (files stay)")
+            if not self.jobs:
+                self.focus = "results" if self.res else "input"
+        elif k in ("p", "enter"):
+            if j.status == "done" and j.path and os.path.exists(j.path):
+                self.open_external(j.path)
+            elif j.status == "done":
+                self.flash("Can't find the file any more", "warn")
+            else:
+                self.flash("It isn't finished yet", "warn")
+        elif k == "o":
+            d = os.path.dirname(j.path) if j.path else j.outdir
+            if os.path.isdir(d):
+                self.open_external(d, tilde(d))
+            else:
+                self.flash("That folder doesn't exist yet", "warn")
+        elif k == "l":
+            self.overlay = {"kind": "log", "job": j, "top": 0, "follow": True}
+        elif k == "y":
+            if j.path:
+                self.copy(j.path, "file path")
+            else:
+                self.copy(j.url)
+
+    def key_edit(self, k):
+        if k == "enter":
+            self.commit_edit()
+        elif k in ("esc", "ctrl-c"):
+            self.edit = None
+        elif k == "tab":
+            self.complete_dir()
+        elif k == "ctrl-v":
+            t = self.clipboard()
+            if t:
+                self.edit.insert(t.strip())
+        else:
+            self.edit.key(k)
+
+    def open_formats(self):
+        r = self.res
+        if not r:
+            self.flash("Look a video up first", "warn")
+            return
+        if r["kind"] != "single":
+            self.flash("Exact formats are for one video at a time: look up a single link", "warn")
+            return
+        it = r["items"][0]
+        if not it.info or not usable(it.info):
+            self.flash("No list of formats for this one", "warn")
+            return
+        self.overlay = {"kind": "formats", "rows": format_rows(it.info), "cur": 0, "top": 0, "item": it}
+
+    def key_overlay(self, k):
+        o = self.overlay
+        if o["kind"] == "formats":
+            if k in ("esc", "q", "f", "ctrl-c"):
+                self.overlay = None
+                return
+            mv = self.move(o["cur"], len(o["rows"]), k)
+            if mv is not None:
+                o["cur"] = mv
+            elif k == "enter":
+                f = o["rows"][o["cur"]][0]
+                ao, vo = is_audio_only(f), is_video_only(f)
+                label = (codec_short(f.get("acodec")) or f.get("ext") or "audio") if ao else \
+                    f"{res_name(res_of(f), f.get('fps'))} {f.get('ext') or ''}".strip()
+                self.custom = {"url": o["item"].url, "id": f["format_id"], "label": label,
+                               "audio": ao, "video_only": vo}
+                if self.s["kind"] != ("audio" if ao else "video"):
+                    self.s["kind"] = "audio" if ao else "video"
+                    save_settings(self.s)
+                self.overlay = None
+                self.flash(f"Using format {f['format_id']} ({label})" + (" + best audio" if vo else "")
+                           + ". Change Quality to go back to automatic.", "info", 6)
+        else:
+            if k in ("esc", "q", "l", "ctrl-c"):
+                self.overlay = None
+            elif k in ("up", "k"):
+                o["top"], o["follow"] = max(0, o["top"] - 1), False
+            elif k in ("down", "j"):
+                o["top"] += 1
+            elif k == "pgup":
+                o["top"], o["follow"] = max(0, o["top"] - self.page), False
+            elif k == "pgdn":
+                o["top"] += self.page
+            elif k in ("home", "g"):
+                o["top"], o["follow"] = 0, False
+            elif k in ("end", "G"):
+                o["follow"] = True
+            elif k == "y":
+                self.copy("\n".join(o["job"].log), "log")
+
+    # ── drawing ──
+    def draw(self):
+        scr = self.scr
+        scr.erase()
+        H, W = scr.getmaxyx()
+        self.cursor_at = None
+        if H < 18 or W < 70:
+            msg = "Make the terminal a bit bigger"
+            self.put(H // 2 - 1, max(0, (W - len(msg)) // 2), msg, self.c["yellow"] | self.B)
+            sub = f"need 70×18, now {W}×{H}"
+            self.put(H // 2, max(0, (W - len(sub)) // 2), sub, self.c["grey"])
+            scr.refresh()
+            return
+        self.draw_header(W)
+        self.draw_input(2, W)
+        self.put(3, 0, "─" * W, self.c["grey"])
+        avail = H - 6
+        n = len(self.jobs)
+        rows = min(max(n, 1), max(2, (avail - 2) * 2 // 5))
+        dl_top = 4 + avail - (rows + 2)
+        ow = min(42, max(36, W // 3))
+        lw = W - ow - 1
+        self.page = max(1, dl_top - 6)
+        self.draw_results(4, dl_top, 0, lw)
+        for y in range(4, dl_top):
+            self.put(y, lw, "│", self.c["grey"])
+        self.draw_options(4, dl_top, lw + 1, ow)
+        self.draw_downloads(dl_top, H - 2, W)
+        self.draw_footer(H, W)
+        if self.overlay:
+            self.draw_overlay(H, W)
+        if self.modal:
+            self.draw_modal(H, W)
+        try:
+            if self.cursor_at and not self.modal and not self.overlay:
+                curses.curs_set(1)
+                scr.move(*self.cursor_at)
+            else:
+                curses.curs_set(0)
+        except curses.error:
+            pass
+        scr.refresh()
+
+    def heading(self, y, x, text, focused, w=None):
+        return self.put(y, x, text, (self.c["accent"] if focused else self.c["grey"]) | self.B, w)
+
+    def draw_header(self, W):
+        self.put(0, 1, "▼ ytdl", self.c["accent"] | self.B)
+        right = []
+        if self.s["cookies"] != "off":
+            right.append(f"cookies: {self.s['cookies']}")
+        if self.version:
+            right.append(f"yt-dlp {self.version}")
+        r = " · ".join(right)
+        self.put(0, W - 1 - swidth(r), r, self.c["grey"])
+        self.put(1, 0, "─" * W, self.c["grey"])
+
+    def draw_input(self, y, W):
+        c, B = self.c, self.B
+        focused = self.focus == "input" and not self.edit
+        self.put(y, 1, "›", (c["accent"] if focused else c["grey"]) | B)
+        right = ""
+        if self.fetch:
+            right = f"{self.spin()} looking up…  esc to stop"
+        x0 = 3
+        w = W - x0 - (swidth(right) + 3 if right else 1)
+        if not self.inp.buf:
+            ph = ("paste a link with ctrl-v, or type words to search YouTube" if focused
+                  else "press / to type a link or a search  ·  ctrl-v pastes and looks it up")
+            self.put(y, x0, ph, c["grey"], w)
+            if focused:
+                self.cursor_at = (y, x0)
+        else:
+            text, cx = self.inp.view(w)
+            self.put(y, x0, text, 0 if focused else c["grey"])
+            if focused:
+                self.cursor_at = (y, x0 + cx)
+        if right:
+            self.put(y, W - 1 - swidth(right), right, c["cyan"])
+
+    def draw_results(self, top, bot, x0, w):
+        c, B = self.c, self.B
+        focused = self.focus == "results"
+        if self.fetch:
+            f = self.fetch
+            self.heading(top, x0 + 1, "LOOKING UP", True)
+            what = "searching YouTube for" if f.search else "asking yt-dlp about"
+            self.put(top + 2, x0 + 2, self.spin(), c["cyan"] | B)
+            self.put(top + 2, x0 + 4, what, c["grey"])
+            for i, ln in enumerate(wrap(f.text, w - 6)[:3]):
+                self.put(top + 3 + i, x0 + 4, ln, B)
+            self.put(top + 7, x0 + 4, f"{int(time.time() - f.t0)}s · YouTube usually takes a few seconds",
+                     c["grey"], w - 5)
+            return
+        if self.res_err:
+            self.put(top, x0 + 1, "COULDN'T LOOK THAT UP", c["red"] | B)
+            y = top + 2
+            for ln in wrap(self.res_err, w - 4)[:max(1, bot - y - 3)]:
+                self.put(y, x0 + 2, ln)
+                y += 1
+            hint = err_hint(self.res_err)
+            if hint:
+                self.put(y + 1, x0 + 2, "→ " + hint, c["yellow"], w - 3)
+            return
+        if not self.res:
+            return self.draw_welcome(top, bot, x0, w)
+        if self.res["kind"] == "single":
+            return self.draw_single(top, bot, x0, w, focused)
+        self.draw_list(top, bot, x0, w, focused)
+
+    def draw_welcome(self, top, bot, x0, w):
+        c, B = self.c, self.B
+        self.heading(top, x0 + 1, "START", False)
+        y = top + 2
+        intro = [("Paste a link with ctrl-v, or type words to search YouTube,", B),
+                 ("then press enter.", B), ("", 0),
+                 ("Works with videos, playlists and channels on YouTube and", 0),
+                 ("the ~1800 other sites yt-dlp knows: SoundCloud, Vimeo,", 0),
+                 ("Twitch, TikTok, Bandcamp, Reddit, X…", 0),
+                 ("Several links at once? Separate them with spaces.", c["grey"]), ("", 0)]
+        for text, attr in intro:
+            for ln in (wrap(text, w - 4) if text else [""]):
+                if y >= bot:
+                    return
+                self.put(y, x0 + 2, ln, attr)
+                y += 1
+        keys = [("tab", "move between panes"), ("space", "pick items in a list"), ("d", "download"),
+                ("f", "choose an exact format"), ("q", "quit")]
+        for key, desc in keys:
+            if y >= bot:
+                return
+            self.put(y, x0 + 4, key, c["accent"] | B)
+            self.put(y, x0 + 11, desc, c["grey"])
+            y += 1
+
+    def draw_single(self, top, bot, x0, w, focused):
+        c, B = self.c, self.B
+        it = self.res["items"][0]
+        info = it.info or {}
+        self.heading(top, x0 + 1, self.res["head"], focused)
+        x, tw = x0 + 2, w - 4
+        y = top + 2
+        for ln in wrap(it.title, tw)[:2]:
+            self.put(y, x, ln, B)
+            y += 1
+        meta = [it.channel, clock(it.duration) if it.duration else "",
+                f"{human(it.views)} views" if it.views else "", fmt_date(it.upload_date)]
+        self.put(y, x, " · ".join(m for m in meta if m), c["grey"], tw)
+        y += 1
+        if it.live:
+            self.put(y, x, "● LIVE: records from now until you stop it", c["red"] | B, tw)
+            y += 1
+        y += 1
+        fm = usable(info)
+        lab = 12
+
+        def row(label, value, attr=0):
+            nonlocal y
+            lines = wrap(value, tw - lab)
+            for i, ln in enumerate(lines):
+                if y >= bot - 1:
+                    return
+                if i == 0:
+                    self.put(y, x, label, c["grey"])
+                self.put(y, x + lab, ln, attr)
+                y += 1
+
+        if fm:
+            heights = sorted({res_of(f) for f in fm if not is_audio_only(f) and res_of(f)}, reverse=True)
+            if heights:
+                row("Video", " · ".join(res_name(h) for h in heights))
+            elif any(not is_audio_only(f) for f in fm):
+                row("Video", "yes")
+            else:
+                row("Video", "none, this is sound only")
+            a = best_audio(fm)
+            if a:
+                rate = f" {round(abr(a))}k" if abr(a) else ""
+                row("Audio", f"up to{rate} {codec_short(a.get('acodec')) or a.get('ext')}")
+            desc, size = preview(info, self.s, self.custom_for(it, self.s["kind"] == "video"))
+            if desc:
+                y += 1
+                row("You'll get", desc + (f" · ≈ {fmt_size(size)}" if size else ""), c["green"] | B)
+        y += 1
+        tips = [("d", "download it")]
+        if fm:
+            tips.append(("f", "pick an exact format"))
+        if self.res["in_playlist"]:
+            tips.append(("L", "it's in a playlist: load the whole playlist"))
+        tips.append(("b", "open in browser"))
+        for key, desc in tips:
+            if y >= bot - 1:
+                break
+            self.put(y, x, key, c["accent"] | B)
+            self.put(y, x + 3, desc, c["grey"], tw - 3)
+            y += 1
+        self.put(bot - 1, x, it.url, c["grey"], tw)
+
+    def draw_list(self, top, bot, x0, w, focused):
+        c, B = self.c, self.B
+        r = self.res
+        items = r["items"]
+        n = len(items)
+        picked = sum(i.picked for i in items)
+        if r["search"]:
+            right = f"{n} results" + (f" · {picked} picked" if picked else "")
+        else:
+            right = f"{picked} of {n} picked"
+        if n > bot - top - 1:
+            right = f"{self.rcur + 1}/{n} · " + right
+        self.heading(top, x0 + 1, r["head"], focused, w - swidth(right) - 4)
+        self.put(top, x0 + w - 1 - swidth(right), right, c["grey"])
+        y0 = top + 1
+        rows = max(1, bot - y0)
+        self.rcur = max(0, min(self.rcur, n - 1))
+        if self.rcur < self.rtop:
+            self.rtop = self.rcur
+        if self.rcur >= self.rtop + rows:
+            self.rtop = self.rcur - rows + 1
+        self.rtop = max(0, min(self.rtop, max(0, n - rows)))
+        nw = len(str(max((i.index for i in items), default=n) or n))
+        chw = min(22, (w - 40) // 2) if w >= 64 else 0
+        for i in range(self.rtop, min(n, self.rtop + rows)):
+            it = items[i]
+            y = y0 + i - self.rtop
+            sel = focused and i == self.rcur
+            if i == self.rcur:
+                self.put(y, x0 + 1, "›", (c["accent"] | B) if focused else c["grey"])
+            self.put(y, x0 + 3, "●" if it.picked else "○", c["green"] | B if it.picked else c["grey"])
+            self.put(y, x0 + 5, f"{it.index or i + 1:>{nw}}", c["grey"])
+            dur = "LIVE" if it.live else "list" if it.nested else clock(it.duration) if it.duration else ""
+            tx = x0 + 5 + nw + 2
+            right_w = (chw + 2 if chw else 0) + 8
+            self.put(y, tx, clip(it.title, x0 + w - right_w - tx - 1), (c["accent"] | B) if sel else 0)
+            if chw:
+                self.put(y, x0 + w - right_w, clip(it.channel, chw), c["grey"])
+            self.put(y, x0 + w - 1 - swidth(dur), dur, c["red"] if it.live else c["grey"])
+
+    def draw_options(self, top, bot, x0, w):
+        c, B = self.c, self.B
+        focused = self.focus == "options" or bool(self.edit)
+        self.heading(top, x0 + 1, "OPTIONS", focused)
+        rows = self.opt_rows()
+        self.orow = max(0, min(self.orow, len(rows) - 1))
+        lines = []
+        for i, r in enumerate(rows):
+            if r[0] == "go":
+                lines.append(None)
+            lines.append(i)
+        avail = max(1, bot - top - 1)
+        li = lines.index(self.orow)
+        if li < self.otop:
+            self.otop = li
+        if li >= self.otop + avail:
+            self.otop = li - avail + 1
+        self.otop = max(0, min(self.otop, max(0, len(lines) - avail)))
+        lab = 14
+        vx, vw = x0 + 2 + lab, w - lab - 3
+        for jx in range(self.otop, min(len(lines), self.otop + avail)):
+            i = lines[jx]
+            if i is None:
+                continue
+            y = top + 1 + jx - self.otop
+            key, label, val = rows[i]
+            sel = focused and i == self.orow
+            if key == "go":
+                n = self.download_count()
+                txt = f" ▶ Download {n} " if n > 1 else " ▶ Download "
+                attr = (c["accent"] | B | curses.A_REVERSE) if sel else (c["accent"] | B) if n else c["grey"]
+                self.put(y, x0 + 2, txt, attr)
+                continue
+            if sel:
+                self.put(y, x0, "›", c["accent"] | B)
+            self.put(y, x0 + 2, label, (c["accent"] | B) if sel else 0)
+            if key == "dir" and self.edit:
+                text, cx = self.edit.view(vw)
+                self.put(y, vx, text, B)
+                self.cursor_at = (y, vx + cx)
+            elif key == "dir":
+                self.put(y, vx, clip_left(val, vw), B if sel else c["grey"])
+            else:
+                dim = val.startswith(("needs", "n/a")) or (key == "cookies" and val.startswith("none"))
+                txt = f"‹ {val} ›" if sel else val
+                self.put(y, vx, txt, B if sel else (c["yellow"] if dim and key == "thumb" else 0), vw)
+
+    def draw_downloads(self, top, bot, W):
+        c = self.c
+        focused = self.focus == "downloads"
+        self.put(top, 0, "─" * W, c["grey"])
+        x = self.heading(top, 1, " DOWNLOADS ", focused)
+        stats = self.job_stats()
+        if stats:
+            self.put(top, x, stats + " ", c["grey"])
+        rows = max(1, bot - top - 2)
+        n = len(self.jobs)
+        if not n:
+            self.put(top + 1, 3, "Nothing yet. What you download shows up here.", c["grey"])
+            return
+        self.jcur = max(0, min(self.jcur, n - 1))
+        if focused:
+            anchor = self.jcur
+        else:
+            anchor = next((i for i, j in enumerate(self.jobs) if j.status == "running"), None)
+            if anchor is None:
+                anchor = next((i for i, j in enumerate(self.jobs) if j.status == "queued"), n - 1)
+        if anchor < self.jtop:
+            self.jtop = anchor
+        if anchor >= self.jtop + rows:
+            self.jtop = anchor - rows + 1
+        self.jtop = max(0, min(self.jtop, max(0, n - rows)))
+        if n > rows:
+            pos = f" {self.jtop + 1}–{min(n, self.jtop + rows)} of {n} "
+            self.put(top, W - 2 - len(pos), pos, c["grey"])
+        for i in range(self.jtop, min(n, self.jtop + rows)):
+            self.draw_job(top + 1 + i - self.jtop, W, self.jobs[i], focused and i == self.jcur)
+        if focused:
+            self.draw_job_detail(bot - 1, W, self.jobs[self.jcur])
+
+    def draw_job(self, y, W, j, sel):
+        c, B = self.c, self.B
+        icons = {"queued": ("·", c["grey"]), "running": (self.spin(), c["cyan"]), "paused": ("‖", c["yellow"]),
+                 "done": ("✓", c["green"]), "error": ("✗", c["red"]), "cancelled": ("⊘", c["grey"])}
+        icon, ia = icons.get(j.status, ("?", 0))
+        self.put(y, 1, "›" if sel else " ", c["accent"] | B)
+        self.put(y, 3, icon, ia | B)
+        rw = min(54, W // 2)
+        rx = W - rw - 1
+        self.put(y, 5, clip(j.title, rx - 7), (c["accent"] | B) if sel else (c["grey"] if j.status in (
+            "cancelled",) else 0))
+        if j.status == "running":
+            if j.stop_as:
+                self.put(y, rx, "pausing…" if j.stop_as == "paused" else "cancelling…", c["yellow"])
+            elif j.pp:
+                self.put(y, rx, f"{j.pp}…", c["cyan"])
+            elif j.pct is None and not j.got:
+                self.put(y, rx, "starting…", c["grey"])
+            else:
+                phase = j.part_kind if j.kind == "video" else ""
+                self.put(y, rx, phase, c["grey"])
+                bx, bw = rx + 6, rw - 32
+                if j.pct is not None:
+                    self.bar(y, bx, bw, j.pct, c["cyan"])
+                    pct = f"{j.pct * 100:3.0f}%"
+                else:
+                    self.busy_bar(y, bx, bw, c["cyan"])
+                    pct = fmt_size(j.got, True)
+                self.put(y, bx + bw + 1, f"{pct:>5}", B)
+                sp = fmt_size(j.speed) + "/s" if j.speed else ""
+                self.put(y, bx + bw + 7, f"{sp:>11}", c["grey"])
+                eta = clock(j.eta) if j.eta is not None else ""
+                self.put(y, bx + bw + 19, f"{eta:>6}", c["grey"])
+        elif j.status == "queued":
+            self.put(y, rx, f"waiting · {j.label}", c["grey"], rw)
+        elif j.status == "paused":
+            at = f" at {j.pct * 100:.0f}%" if j.pct else ""
+            self.put(y, rx, f"paused{at} · {j.label}", c["yellow"], rw)
+        elif j.status == "done":
+            x = self.put(y, rx, j.label, c["grey"])
+            if j.size:
+                self.put(y, x, f" · {fmt_size(j.size)}", c["green"])
+        elif j.status == "error":
+            self.put(y, rx, "failed: " + (j.err or "?"), c["red"], rw)
+        else:
+            self.put(y, rx, "cancelled", c["grey"])
+
+    def draw_job_detail(self, y, W, j):
+        c = self.c
+        if j.status == "done":
+            text, attr = "→ " + tilde(j.path or j.outdir), c["grey"]
+        elif j.status == "error":
+            hint = err_hint(j.err)
+            text, attr = (j.err or "failed") + (f"  → {hint}" if hint else ""), c["red"]
+        elif j.status == "running" and j.warn:
+            text, attr = "! " + j.warn, c["yellow"]
+        else:
+            text, attr = f"{j.label} · {j.url}", c["grey"]
+        self.put(y, 5, text, attr, W - 6)
+
+    def draw_overlay(self, H, W):
+        o, c, B = self.overlay, self.c, self.B
+        x0, y0, bw, bh = 2, 2, W - 4, H - 4
+        a = c["accent"] | B
+        for y in range(y0, y0 + bh):
+            self.put(y, 0, " " * W)
+        self.put(y0, x0, "╭" + "─" * (bw - 2) + "╮", a)
+        for i in range(1, bh - 1):
+            self.put(y0 + i, x0, "│", a)
+            self.put(y0 + i, x0 + 1, " " * (bw - 2))
+            self.put(y0 + i, x0 + bw - 1, "│", a)
+        self.put(y0 + bh - 1, x0, "╰" + "─" * (bw - 2) + "╯", a)
+        inner = bw - 4
+        rows = bh - 4
+        self.page = max(1, rows - 1)
+        if o["kind"] == "formats":
+            self.put(y0, x0 + 3, f" Formats · {o['item'].title} ", a, bw - 6)
+            widths = [10, 5, 11, 4, 19, 10, 7]
+            heads = ["ID", "EXT", "RESOLUTION", "FPS", "CODECS", "SIZE", "RATE", "NOTE"]
+
+            def line(y, cols, attr):
+                x = x0 + 3
+                for k, txt in enumerate(cols):
+                    cw_ = widths[k] if k < len(widths) else x0 + 2 + inner - x
+                    if cw_ <= 0:
+                        break
+                    right = k in (3, 5, 6)
+                    t = clip(txt, cw_ - 1)
+                    self.put(y, x + (cw_ - 1 - swidth(t) if right else 0), t, attr)
+                    x += cw_ + (1 if right else 0)
+
+            line(y0 + 1, heads, c["grey"] | B)
+            lst = o["rows"]
+            n = len(lst)
+            vis = rows - 1
+            if o["cur"] < o["top"]:
+                o["top"] = o["cur"]
+            if o["cur"] >= o["top"] + vis:
+                o["top"] = o["cur"] - vis + 1
+            for i in range(o["top"], min(n, o["top"] + vis)):
+                y = y0 + 2 + i - o["top"]
+                sel = i == o["cur"]
+                if sel:
+                    self.put(y, x0 + 1, "›", a)
+                f = lst[i][0]
+                attr = (a if sel else (c["cyan"] if is_audio_only(f) else 0))
+                line(y, lst[i][1], attr)
+            self.put(y0 + bh - 2, x0 + 3, "video-only picks get the best audio added automatically",
+                     c["grey"], inner)
+        else:
+            j = o["job"]
+            self.put(y0, x0 + 3, f" Log · {j.title} ", a, bw - 6)
+            lines = []
+            for ln in list(j.log):
+                lines += wrap(ln, inner)
+            vis = rows
+            if o["follow"]:
+                o["top"] = max(0, len(lines) - vis)
+            o["top"] = max(0, min(o["top"], max(0, len(lines) - vis)))
+            for i, ln in enumerate(lines[o["top"]:o["top"] + vis]):
+                attr = c["red"] if ln.startswith("ERROR") else c["yellow"] if ln.startswith("WARNING") else (
+                    c["grey"] if ln.startswith("$ ") else 0)
+                self.put(y0 + 1 + i, x0 + 2, ln, attr, inner)
+            if not lines:
+                self.put(y0 + 2, x0 + 3, "Nothing logged yet.", c["grey"])
+
+    def footer_hints(self):
+        if self.modal:
+            return self.modal["hints"]
+        if self.overlay:
+            if self.overlay["kind"] == "formats":
+                return [("↑↓", "move"), ("enter", "use this format"), ("esc", "close")]
+            return [("↑↓", "scroll"), ("end", "follow"), ("y", "copy log"), ("esc", "close")]
+        if self.edit:
+            return [("enter", "ok"), ("tab", "complete"), ("esc", "cancel"), ("empty", "= default folder")]
+        tail = [("tab", "next pane"), ("q", "quit")]
+        if self.focus == "input":
+            h = [("enter", "look up"), ("ctrl-v", "paste"), ("ctrl-u", "clear")]
+            if self.fetch:
+                h.append(("esc", "stop"))
+            elif self.res or self.jobs:
+                h.append(("esc", "done typing"))
+            return h + [("tab", "next pane")]
+        if self.focus == "results" and self.res:
+            if self.res["kind"] == "single":
+                h = [("d", "download"), ("f", "formats")]
+                if self.res["in_playlist"]:
+                    h.append(("L", "whole playlist"))
+                h += [("b", "browser"), ("y", "copy link")]
+            else:
+                it = self.res["items"][min(self.rcur, len(self.res["items"]) - 1)]
+                h = [("↑↓", "move"), ("space", "pick"), ("a", "all/none"),
+                     ("enter", "open playlist" if it.nested else "download")]
+                if self.back:
+                    h.append(("⌫", "back"))
+            return h + [("/", "new search")] + tail
+        if self.focus == "options":
+            key = self.opt_rows()[min(self.orow, len(self.opt_rows()) - 1)][0]
+            enter = {"go": "download", "dir": "type a folder"}.get(key, "change")
+            return [("↑↓", "move"), ("←→", "change"), ("enter", enter), ("d", "download"), ("/", "new search")] + tail
+        if self.focus == "downloads" and self.jobs:
+            j = self.jobs[min(self.jcur, len(self.jobs) - 1)]
+            h = [("↑↓", "move")]
+            if j.status == "running":
+                h += [("space", "pause"), ("x", "cancel")]
+            elif j.status in ("queued",):
+                h += [("space", "hold"), ("x", "cancel")]
+            elif j.status == "paused":
+                h += [("space", "resume"), ("x", "cancel")]
+            elif j.status in ("error", "cancelled"):
+                h += [("r", "retry"), ("x", "remove")]
+            elif j.status == "done":
+                h += [("p", "play"), ("o", "folder"), ("x", "remove")]
+            if any(x.status == "paused" for x in self.jobs):
+                h.append(("R", "resume all"))
+            h += [("l", "log"), ("c", "clear finished")]
+            return h + tail
+        return [("/", "type a link"), ("ctrl-v", "paste")] + tail
+
+    def draw_footer(self, H, W):
+        c, B = self.c, self.B
+        self.put(H - 2, 0, "─" * W, c["grey"])
+        if self.flash_msg:
+            text, kind = self.flash_msg[:2]
+            icon, attr = {"err": ("✗ ", c["red"]), "warn": ("! ", c["yellow"])}.get(kind, ("› ", c["cyan"]))
+            self.put(H - 2, 1, f" {icon}{text} ", attr | B, W - 2)
+        x = 1
+        for key, desc in self.footer_hints():
+            need = swidth(key) + 1 + swidth(desc)
+            if x + need >= W:
+                break
+            x = self.put(H - 1, x, key, c["accent"] | B)
+            x = self.put(H - 1, x + 1, desc, c["grey"]) + 3
+
+    def draw_modal(self, H, W):
+        m, c, B = self.modal, self.c, self.B
+        lines = m["lines"]
+        bw = min(W - 4, max(44, max(swidth(s) for s in lines) + 6, swidth(m["title"]) + 8))
+        bh = len(lines) + 5
+        y0, x0 = max(0, (H - bh) // 2), (W - bw) // 2
+        a = c["accent"] | B
+        self.put(y0, x0, "╭" + "─" * (bw - 2) + "╮", a)
+        for i in range(1, bh - 1):
+            self.put(y0 + i, x0, "│" + " " * (bw - 2) + "│", a)
+        self.put(y0 + bh - 1, x0, "╰" + "─" * (bw - 2) + "╯", a)
+        self.put(y0, x0 + 3, f" {m['title']} ", a)
+        for i, ln in enumerate(lines):
+            self.put(y0 + 2 + i, x0 + 3, ln, 0, bw - 6)
+        xx = x0 + 3
+        for key, desc in m["hints"]:
+            xx = self.put(y0 + bh - 2, xx, key, a)
+            xx = self.put(y0 + bh - 2, xx + 1, desc, c["grey"]) + 3
+
+
+# ─── entry point ─────────────────────────────────────────────────────────────
+
+def main():
+    args = sys.argv[1:]
+    if any(a in ("-h", "--help") for a in args):
+        print(__doc__.strip())
+        return 0
+    if not shutil.which("yt-dlp"):
+        print("✗ yt-dlp isn't installed. Install it with:  sudo pacman -S yt-dlp", file=sys.stderr)
+        return 1
+    if not shutil.which("ffmpeg"):
+        print("✗ ffmpeg isn't installed (yt-dlp needs it to join video and audio). "
+              "Install it with:  sudo pacman -S ffmpeg", file=sys.stderr)
+        return 1
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print("✗ ytdl-tui needs an interactive terminal. For scripts, use yt-dlp directly.", file=sys.stderr)
+        return 1
+
+    def bye(*_):
+        raise SystemExit(130)
+
+    signal.signal(signal.SIGTERM, bye)
+    signal.signal(signal.SIGHUP, bye)
+
+    holder = {}
+
+    def run(scr):
+        app = holder["app"] = App(scr, " ".join(args))
+        app.loop()
+
+    try:
+        curses.wrapper(run)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        app = holder.get("app")
+        if app:
+            app.shutdown()
+    app = holder.get("app")
+    if app:
+        done = [j for j in app.jobs if j.status == "done" and j.path and j.t0]
+        waiting = [j for j in app.jobs if j.status in ("queued", "paused")]
+        if done or waiting:
+            print()
+        for j in done:
+            print(f"  ✓ {tilde(j.path)}" + (f"  ({fmt_size(j.size)})" if j.size else ""))
+        if waiting:
+            n = len(waiting)
+            print(f"  ‖ {n} unfinished download{'s' if n > 1 else ''} saved; "
+                  "they'll be waiting next time you open ytdl-tui.")
+        if done or waiting:
+            print()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
