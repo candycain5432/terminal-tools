@@ -71,3 +71,7 @@ timelapse sky.mp4 100 --smooth    # blend frames for a motion-blur look
 ```
 
 `timelapse --help` lists every option. Output is H.264 with no audio, so it plays anywhere. Ctrl+C cancels cleanly and leaves no half-written files behind.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
